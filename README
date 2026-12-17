@@ -86,13 +86,19 @@ Module Parameters
 * ignore_resource_conflict
 
   Similar to acpi_enforce_resources=lax, but only affects this driver.
-  When set to 1, this option ignores ACPI I/O resource conflicts that
-  would otherwise prevent the driver from loading.
+  Defaults to 0. Set to 1 to manually ignore ACPI I/O resource conflicts
+  that would otherwise prevent the driver from loading. This does not
+  bypass kernel I/O resource reservations or change system-wide ACPI
+  resource enforcement.
 
-  On Gigabyte motherboards, detected indexed HWM I/O conflicts are
-  automatically allowed when the driver uses the ACPI Global Lock.
-  This applies at any firmware-assigned HWM I/O address. Other motherboards
-  retain normal ACPI resource conflict enforcement.
+  On Gigabyte motherboards, conflicts on indexed HWM I/O are automatically
+  allowed when the driver uses the ACPI Global Lock. This applies at any
+  firmware-assigned HWM I/O address. The separate ECIO mailbox is still
+  subject to normal ACPI resource enforcement, as are I/O conflicts on
+  other motherboards unless this option is set.
+
+  Only use the manual override if necessary. Ignoring resource conflicts
+  without synchronization can cause race conditions.
 
 * mmio [bool] "Controls MMIO feature, on by default, use mmio=off to disable"
 
@@ -155,6 +161,25 @@ Add USB2DACUP voltage setting and monitoring (for certain boards with this featu
 
 CHANGELOG:
 =========
+
+SUPPORT NOTE - Dec 2026
+============
+
+Adds ACPI Global Lock synchronization for indexed HWM I/O on Gigabyte
+motherboards, including the indexed I/O portion of hybrid H2RAM backends.
+The lock is held across the HWM transaction rather than individual port
+accesses. Recognized firmware mutexes (MUT0, SIOK and DBS3) are also used
+for Super I/O configuration access when present.
+
+The motherboard-specific ACPI resource conflict whitelist has been
+removed. With ACPI enabled, indexed HWM I/O conflicts on Gigabyte boards
+are handled automatically. ECIO conflicts and conflicts on other boards
+remain subject to normal ACPI resource enforcement.
+
+This allows it87 and gigabyte_wmi to coexist when their indexed HWM
+accesses use the same ACPI locks. Non-cooperating AML and SMM accesses
+are not synchronized. MMIO-only HWM resource handling and kernel I/O
+resource reservations are unchanged.
 
 SUPPORT NOTE - Nov 2026
 ============
@@ -509,21 +534,7 @@ Module Parameters
 
 * ignore_resource_conflict
 
-  Similar to acpi_enforce_resources=lax, but only affects this driver.
-  When set to 1, this option ignores ACPI I/O resource conflicts that
-  would otherwise prevent the driver from loading. System-wide
-  acpi_enforce_resources settings are unchanged.
-
-  On Gigabyte motherboards, detected indexed HWM I/O conflicts are
-  automatically allowed when the driver uses the ACPI Global Lock.
-  This applies at any firmware-assigned HWM I/O address. The separate
-  ECIO mailbox range is not automatically exempted. Other motherboards
-  retain normal ACPI resource conflict enforcement.
-
-  The Global Lock coordinates access with cooperating ACPI methods; it
-  does not protect against firmware or other software that ignores the
-  lock. Manually ignoring conflicts is inherently risky and may result
-  in race conditions or unexpected system reboots.
+  See the current Module Parameters section above.
 
 * mmio
 
