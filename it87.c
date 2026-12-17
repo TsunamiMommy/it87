@@ -106,6 +106,8 @@
 
 #define DRVNAME "it87"
 
+#define IT87_ACPI_LOCK_TIMEOUT	1000	/* milliseconds */
+
 enum chips { it87, it8712, it8716, it8718, it8720, it8721, it8728, it8732,
     it8736, it8738, it8771, it8772, it8781, it8782, it8783, it8785,
     it8786, it8790, it8792, it8603, it8606, it8607, it8613, it8620,
@@ -207,14 +209,220 @@ static inline void superio_select(int ioreg, int ldn)
 	outb(ldn, ioreg + 1);
 }
 
-static inline int superio_enter(int ioreg, bool noentry)
+#ifdef CONFIG_ACPI
+/*
+ * Gigabyte AML may use several independent mutexes for the same Super I/O
+ * configuration ports. These paths describe firmware interfaces, not
+ * motherboard models. The DSDT MUT0 uses the SP1O configuration base;
+ * GSWApp SIOK/DBS3 and the GAWD watchdog use the 0x2e configuration pair.
+ */
+#define IT87_MAX_SIO_MUTEXES	8
+
+struct it87_sio_mutex {
+	acpi_handle handle;
+	const char *name;
+};
+
+static struct it87_sio_mutex it87_sio_mutexes[2][IT87_MAX_SIO_MUTEXES];
+static unsigned int it87_sio_mutex_count[2];
+
+static void it87_acpi_sio_release(unsigned int slot, unsigned int count)
 {
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	acpi_status status;
+
+	while (count) {
+		count--;
+		status = acpi_release_mutex(locks[count].handle, NULL);
+		if (ACPI_FAILURE(status))
+			pr_warn_ratelimited("ACPI SIO mutex %s release failed: %s\n",
+					    locks[count].name,
+					    acpi_format_exception(status));
+	}
+}
+
+static bool it87_acpi_sio_has_mutexes(int ioreg)
+{
+	return it87_sio_mutex_count[ioreg == REG_4E] != 0;
+}
+
+static int it87_acpi_sio_lock(int ioreg)
+{
+	unsigned int slot = ioreg == REG_4E;
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	unsigned int i;
+	acpi_status status;
+
+	for (i = 0; i < it87_sio_mutex_count[slot]; i++) {
+		status = acpi_acquire_mutex(locks[i].handle, NULL,
+					    IT87_ACPI_LOCK_TIMEOUT);
+		if (ACPI_FAILURE(status)) {
+			pr_warn_ratelimited("ACPI SIO mutex %s acquisition failed: %s\n",
+					    locks[i].name,
+					    acpi_format_exception(status));
+			it87_acpi_sio_release(slot, i);
+			return status == AE_TIME ? -ETIMEDOUT : -EIO;
+		}
+	}
+
+	return 0;
+}
+
+static void it87_acpi_sio_unlock(int ioreg)
+{
+	unsigned int slot = ioreg == REG_4E;
+
+	it87_acpi_sio_release(slot, it87_sio_mutex_count[slot]);
+}
+
+static bool __init it87_acpi_has_object(acpi_handle parent, acpi_string name,
+				       acpi_object_type type)
+{
+	acpi_handle handle;
+	acpi_object_type actual;
+
+	return ACPI_SUCCESS(acpi_get_handle(parent, name, &handle)) &&
+	       ACPI_SUCCESS(acpi_get_type(handle, &actual)) && actual == type;
+}
+
+static void __init it87_acpi_add_sio_mutex(int ioreg, acpi_handle parent,
+					   acpi_string name, const char *label)
+{
+	unsigned int slot = ioreg == REG_4E;
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	unsigned int *count = &it87_sio_mutex_count[slot];
+	acpi_handle handle;
+	acpi_object_type type;
+	unsigned int i;
+
+	if (ACPI_FAILURE(acpi_get_handle(parent, name, &handle)) ||
+	    ACPI_FAILURE(acpi_get_type(handle, &type)) ||
+	    type != ACPI_TYPE_MUTEX)
+		return;
+
+	for (i = 0; i < *count; i++)
+		if (locks[i].handle == handle)
+			return;
+
+	if (WARN_ON(*count >= IT87_MAX_SIO_MUTEXES))
+		return;
+
+	locks[*count].handle = handle;
+	locks[*count].name = label;
+	(*count)++;
+
+	pr_info("Using ACPI Super I/O mutex %s for 0x%x\n", label, ioreg);
+}
+
+/* Check for the paired entry/exit methods and I/O region, not just a name. */
+static bool __init it87_acpi_sio_interface(acpi_handle scope,
+					  acpi_string enter, acpi_string exit,
+					  acpi_string region)
+{
+	return it87_acpi_has_object(scope, enter, ACPI_TYPE_METHOD) &&
+	       it87_acpi_has_object(scope, exit, ACPI_TYPE_METHOD) &&
+	       it87_acpi_has_object(scope, region, ACPI_TYPE_REGION);
+}
+
+static void __init it87_acpi_sio_init(bool gigabyte)
+{
+	static const struct {
+		acpi_string scope;
+		const char *label;
+	} dsdt_sio[] = {
+		{ "\\_SB.PCI0.SBRG.SIO1", "\\_SB.PCI0.SBRG.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPCB.SIO1", "\\_SB.PCI0.LPCB.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPC0.SIO1", "\\_SB.PCI0.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPC0.SIO1", "\\_SB.PC00.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPCB.SIO1", "\\_SB.PC00.LPCB.SIO1.MUT0" },
+	};
+	unsigned long long port;
+	acpi_handle scope;
+	unsigned int i;
+
+	if (!gigabyte || acpi_disabled)
+		return;
+
+	/* The DSDT's PnP configuration methods use the base named SP1O. */
+	if (ACPI_SUCCESS(acpi_evaluate_integer(NULL, "\\SP1O", NULL, &port)) &&
+	    (port == REG_2E || port == REG_4E)) {
+		for (i = 0; i < ARRAY_SIZE(dsdt_sio); i++) {
+			if (ACPI_SUCCESS(acpi_get_handle(NULL, dsdt_sio[i].scope,
+							 &scope)) &&
+			    it87_acpi_sio_interface(scope, "ENFG", "EXFG", "IOID"))
+				it87_acpi_add_sio_mutex(port, scope, "MUT0",
+						       dsdt_sio[i].label);
+		}
+	}
+
+	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\GSA1", &scope))) {
+		if (it87_acpi_sio_interface(scope, "SIOL", "SIOM", "SIOH"))
+			it87_acpi_add_sio_mutex(REG_2E, scope, "SIOK", "\\GSA1.SIOK");
+		if (it87_acpi_sio_interface(scope, "DBS5", "DBS6", "DBS0"))
+			it87_acpi_add_sio_mutex(REG_2E, scope, "DBS3", "\\GSA1.DBS3");
+	}
+
 	/*
-	 * Try to reserve ioreg and ioreg + 1 for exclusive access.
+	 * Some Intel GSWApp tables contain a separate watchdog interface.
+	 * Its methods hold the root MUT0 before accessing Lock fields.
 	 */
+	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\WMI0", &scope)) &&
+	    it87_acpi_sio_interface(scope, "ENFG", "EXFG", "IOID") &&
+	    it87_acpi_has_object(scope, "WDEN", ACPI_TYPE_METHOD))
+		it87_acpi_add_sio_mutex(REG_2E, NULL, "\\MUT0", "\\MUT0");
+}
+#else
+static inline bool it87_acpi_sio_has_mutexes(int ioreg)
+{
+	return false;
+}
+
+static inline int it87_acpi_sio_lock(int ioreg)
+{
+	return 0;
+}
+
+static inline void it87_acpi_sio_unlock(int ioreg)
+{
+}
+
+static inline void it87_acpi_sio_init(bool gigabyte)
+{
+}
+#endif
+
+static inline int superio_claim(int ioreg)
+{
+	int err;
+
 	if (!request_muxed_region(ioreg, 2, DRVNAME))
 		return -EBUSY;
 
+	err = it87_acpi_sio_lock(ioreg);
+	if (err)
+		release_region(ioreg, 2);
+
+	return err;
+}
+
+static inline void superio_release(int ioreg)
+{
+	it87_acpi_sio_unlock(ioreg);
+	release_region(ioreg, 2);
+}
+
+static inline void __superio_exit(int ioreg)
+{
+	outb(0x02, ioreg);
+	outb(0x02, ioreg + 1);
+}
+
+static inline int superio_enter(int ioreg, bool noentry)
+{
+	int err = superio_claim(ioreg);
+
+	if (err)
+		return err;
 	if (!noentry)
 		__superio_enter(ioreg);
 	return 0;
@@ -222,11 +430,9 @@ static inline int superio_enter(int ioreg, bool noentry)
 
 static inline void superio_exit(int ioreg, bool noexit)
 {
-	if (!noexit) {
-		outb(0x02, ioreg);
-		outb(0x02, ioreg + 1);
-	}
-	release_region(ioreg, 2);
+	if (!noexit)
+		__superio_exit(ioreg);
+	superio_release(ioreg);
 }
 
 /* PCI Read Routine */
@@ -1075,6 +1281,8 @@ struct it87_data {
 
 	u8 smbus_bitmap;	/* !=0 if SMBus needs to be disabled */
 	u8 saved_bank;		/* saved bank register value */
+	bool use_acpi_global_lock;
+	u32 acpi_global_lock_handle;
 	u8 ec_special_config;	/* EC special config register restore value */
 	u8 sioaddr;		/* SIO port address */
 
@@ -3005,41 +3213,137 @@ static void _it87_io_write(struct it87_data *data, u16 reg, u8 value)
 	outb_p(value, data->addr + IT87_DATA_REG_OFFSET);
 }
 
-static int smbus_disable(struct it87_data *data)
+/*
+ * Field/IndexField Lock rules in Gigabyte GSWApp use the ACPI Global
+ * Lock. Hold it over the complete HWM transaction, not individual port
+ * accesses (which would allow another user to change the bank/index).
+ */
+static int it87_acpi_global_lock(struct it87_data *data)
 {
-	int err;
+#ifdef CONFIG_ACPI
+	acpi_status status;
 
-	if (data->smbus_bitmap) {
-		err = superio_enter(data->sioaddr, has_noconf(data));
-		if (err)
-			return err;
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config & ~data->smbus_bitmap);
-		superio_exit(data->sioaddr, has_noconf(data));
-		if (has_bank_sel(data) && !data->mmio)
-			data->saved_bank = _it87_io_read(data, IT87_REG_BANK);
+	if (data->use_acpi_global_lock) {
+		status = acpi_acquire_global_lock(IT87_ACPI_LOCK_TIMEOUT,
+						&data->acpi_global_lock_handle);
+		if (ACPI_FAILURE(status)) {
+			pr_warn_ratelimited("ACPI Global Lock acquisition failed: %s\n",
+					    acpi_format_exception(status));
+			return status == AE_TIME ? -ETIMEDOUT : -EIO;
+		}
 	}
+#endif
 	return 0;
 }
 
-static int smbus_enable(struct it87_data *data)
+static void it87_acpi_global_unlock(struct it87_data *data)
+{
+#ifdef CONFIG_ACPI
+	acpi_status status;
+
+	if (data->use_acpi_global_lock) {
+		status = acpi_release_global_lock(data->acpi_global_lock_handle);
+		if (ACPI_FAILURE(status))
+			pr_warn_ratelimited("ACPI Global Lock release failed: %s\n",
+					    acpi_format_exception(status));
+	}
+#endif
+}
+
+/*
+ * Do not release the configuration mutexes or reservation between
+ * disabling and restoring SMBus shadowing. Reacquiring a firmware
+ * mutex at the end of the transaction could fail and leave SMBus off.
+ * The Global Lock also requires this to preserve lock ordering.
+ */
+static bool it87_hold_sio_for_access(struct it87_data *data)
+{
+	return data->use_acpi_global_lock ||
+	       it87_acpi_sio_has_mutexes(data->sioaddr);
+}
+
+static int it87_smbus_config(struct it87_data *data, bool enable)
 {
 	int err;
 
-	if (data->smbus_bitmap) {
-		if (has_bank_sel(data) && !data->mmio)
-			_it87_io_write(data, IT87_REG_BANK, data->saved_bank);
+	if (!data->smbus_bitmap)
+		return 0;
+
+	if (it87_hold_sio_for_access(data)) {
+		if (!has_noconf(data))
+			__superio_enter(data->sioaddr);
+	} else {
 		err = superio_enter(data->sioaddr, has_noconf(data));
 		if (err)
 			return err;
-
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config);
+	}
+	superio_select(data->sioaddr, PME);
+	superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
+		     enable ? data->ec_special_config :
+		     data->ec_special_config & ~data->smbus_bitmap);
+	if (it87_hold_sio_for_access(data)) {
+		if (!has_noconf(data))
+			__superio_exit(data->sioaddr);
+	} else {
 		superio_exit(data->sioaddr, has_noconf(data));
 	}
+
 	return 0;
+}
+
+/*
+ * The configuration port reservation (and any configuration AML mutexes)
+ * must precede the Global Lock. In particular, do not acquire a named
+ * AML mutex while holding the Global Lock: AML may take them in the
+ * opposite order. Claim everything before changing hardware state.
+ */
+static int it87_access_begin(struct it87_data *data)
+{
+	int err;
+
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap) {
+		err = superio_claim(data->sioaddr);
+		if (err)
+			return err;
+	}
+
+	err = it87_acpi_global_lock(data);
+	if (err)
+		goto release_sio;
+
+	err = it87_smbus_config(data, false);
+	if (err)
+		goto release_global;
+
+	if (data->smbus_bitmap && has_bank_sel(data) && !data->mmio)
+		data->saved_bank = _it87_io_read(data, IT87_REG_BANK);
+
+	return 0;
+
+release_global:
+	it87_acpi_global_unlock(data);
+release_sio:
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap)
+		superio_release(data->sioaddr);
+
+	return err;
+}
+
+static void it87_access_end(struct it87_data *data)
+{
+	int err;
+
+	if (data->smbus_bitmap && has_bank_sel(data) && !data->mmio)
+		_it87_io_write(data, IT87_REG_BANK, data->saved_bank);
+
+	err = it87_smbus_config(data, true);
+	if (err)
+		pr_warn_ratelimited("Failed to restore SMBus configuration: %d\n",
+				    err);
+
+	it87_acpi_global_unlock(data);
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap)
+		superio_release(data->sioaddr);
 }
 
 static u8 it87_io_set_bank(struct it87_data *data, u8 bank)
@@ -3758,7 +4062,7 @@ static int it87_lock(struct it87_data *data)
 	int err;
 
 	mutex_lock(&data->update_lock);
-	err = smbus_disable(data);
+	err = it87_access_begin(data);
 	if (err)
 		mutex_unlock(&data->update_lock);
 	return err;
@@ -3766,7 +4070,7 @@ static int it87_lock(struct it87_data *data)
 
 static void it87_unlock(struct it87_data *data)
 {
-	smbus_enable(data);
+	it87_access_end(data);
 	mutex_unlock(&data->update_lock);
 }
 
@@ -3810,7 +4114,7 @@ static struct it87_data *it87_update_device(struct device *dev)
 
 	if (time_after64(get_jiffies_64(), data->last_updated + HZ + HZ / 2) ||
 		         !data->valid) {
-		err = smbus_disable(data);
+		err = it87_access_begin(data);
 		if (err) {
 			ret = ERR_PTR(err);
 			goto unlock;
@@ -3924,7 +4228,7 @@ static struct it87_data *it87_update_device(struct device *dev)
 		}
 		data->last_updated = get_jiffies_64();
 		data->valid = true;
-		smbus_enable(data);
+		it87_access_end(data);
 	}
 unlock:
 	mutex_unlock(&data->update_lock);
@@ -7399,15 +7703,29 @@ static int it87_probe(struct platform_device *pdev)
 	/* Initialize register accessors (select IO vs MMIO backend) */
 	it87_init_regs(pdev);
 
-	/* Disable SMBus shadowing while probing sensor blocks */
-	err = smbus_disable(data);
+#ifdef CONFIG_ACPI
+	/*
+	 * Serialize conventional HWM I/O on Gigabyte boards regardless of
+	 * the firmware-assigned port address. Hybrid backends also use
+	 * conventional indexed I/O for part of their register space.
+	 */
+	data->use_acpi_global_lock = gigabyte_dmi_valid && !acpi_disabled &&
+		res_io &&
+		(data->read == _it87_io_read || data->read == it87_io_read ||
+		 data->read == it87_h2ram_read || data->read == it87_ecio_read);
+	if (data->use_acpi_global_lock)
+		dev_info(dev, "Using ACPI Global Lock for indexed HWM I/O\n");
+#endif
+
+	/* Acquire HWM access while probing sensor blocks */
+	err = it87_access_begin(data);
 	if (err)
 		return err;
 
 	if ((data->read(data, IT87_REG_CONFIG) & 0x80) ||
        data->read(data, IT87_REG_CHIPID) != 0x90)
 	{
-		smbus_enable(data);
+		it87_access_end(data);
 		return -ENODEV;
 	}
 
@@ -7491,7 +7809,7 @@ static int it87_probe(struct platform_device *pdev)
 		data->has_fan |= (BIT(data->it57xx_fans) - 1)
 				 << IT87_H2RAM_BASE_FANS;
 
-	smbus_enable(data);
+	it87_access_end(data);
 
 	if (!sio_data->skip_vid)
 	{
@@ -7739,7 +8057,7 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 		phys_addr_t end   = mmio_address + MMIO_HI_BOUND; /* 0x000–0x3FF */
 
 		/* H2RAM chips have an extra EC/HWM block mapped into the window
-	 * at base+0x900..base+0xCFF instead of base+0x000..base+0x3FF. */
+	     * at base+0x900..base+0xCFF instead of base+0x000..base+0x3FF. */
 		if (sio_data->mmio_h2ram)
 		{
 			start = mmio_address;
@@ -8003,6 +8321,8 @@ static int __init sm_it87_init(void)
 	err = gigabyte_ids_init();
 	if (err)
 		return err;
+
+	it87_acpi_sio_init(gigabyte_dmi_valid);
 
 	err = platform_driver_register(&it87_driver);
 	if (err) {
