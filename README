@@ -86,13 +86,13 @@ Module Parameters
 * ignore_resource_conflict
 
   Similar to acpi_enforce_resources=lax, but only affects this driver.
-  ACPI resource conflicts are ignored if this parameter is provided and
-  set to 1.
-  Provided since there are reports that system-wide acpi_enfore_resources=lax
-  can result in boot failures on some systems.
-  Note: This is inherently risky since it means that both ACPI and this driver
-  may access the chip at the same time. This can result in race conditions and,
-  worst case, result in unexpected system reboots.
+  When set to 1, this option ignores ACPI I/O resource conflicts that
+  would otherwise prevent the driver from loading.
+
+  On Gigabyte motherboards, detected indexed HWM I/O conflicts are
+  automatically allowed when the driver uses the ACPI Global Lock.
+  This applies at any firmware-assigned HWM I/O address. Other motherboards
+  retain normal ACPI resource conflict enforcement.
 
 * mmio [bool] "Controls MMIO feature, on by default, use mmio=off to disable"
 
@@ -510,13 +510,20 @@ Module Parameters
 * ignore_resource_conflict
 
   Similar to acpi_enforce_resources=lax, but only affects this driver.
-  ACPI resource conflicts are ignored if this parameter is provided and
-  set to 1.
-  Provided since there are reports that system-wide acpi_enfore_resources=lax
-  can result in boot failures on some systems.
-  Note: This is inherently risky since it means that both ACPI and this driver
-  may access the chip at the same time. This can result in race conditions and,
-  worst case, result in unexpected system reboots.
+  When set to 1, this option ignores ACPI I/O resource conflicts that
+  would otherwise prevent the driver from loading. System-wide
+  acpi_enforce_resources settings are unchanged.
+
+  On Gigabyte motherboards, detected indexed HWM I/O conflicts are
+  automatically allowed when the driver uses the ACPI Global Lock.
+  This applies at any firmware-assigned HWM I/O address. The separate
+  ECIO mailbox range is not automatically exempted. Other motherboards
+  retain normal ACPI resource conflict enforcement.
+
+  The Global Lock coordinates access with cooperating ACPI methods; it
+  does not protect against firmware or other software that ignores the
+  lock. Manually ignoring conflicts is inherently risky and may result
+  in race conditions or unexpected system reboots.
 
 * mmio
 

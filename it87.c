@@ -1767,7 +1767,6 @@ static int gbw_siv_volt_count(u8 *count)
 /* Board specific settings from DMI matching */
 struct it87_dmi_data {
 	u8 skip_pwm;		/* pwm channels to skip for this board  */
-	bool skip_acpi_res;	/* ignore acpi failures on this board */
 };
 
 /* Global for results from DMI matching, if needed */
@@ -7586,6 +7585,22 @@ static int it87_check_pwm(struct device *dev)
 	return 1;
 }
 
+/*
+ * Keep resource conflict handling and runtime locking in agreement.
+ * As in it87_init_regs(), a hybrid H2RAM MMIO backend also uses indexed
+ * HWM I/O, but native and bridge-backed MMIO-only backends do not.
+ */
+static bool it87_hwm_uses_global_lock(bool has_io, bool has_mmio,
+				     bool mmio_bridge, bool mmio_h2ram)
+{
+#ifdef CONFIG_ACPI
+	return gigabyte_dmi_valid && !acpi_disabled && has_io &&
+	       (!has_mmio || (!mmio_bridge && mmio_h2ram));
+#else
+	return false;
+#endif
+}
+
 static int it87_probe(struct platform_device *pdev)
 {
 	struct it87_data      *data;
@@ -7703,19 +7718,12 @@ static int it87_probe(struct platform_device *pdev)
 	/* Initialize register accessors (select IO vs MMIO backend) */
 	it87_init_regs(pdev);
 
-#ifdef CONFIG_ACPI
-	/*
-	 * Serialize conventional HWM I/O on Gigabyte boards regardless of
-	 * the firmware-assigned port address. Hybrid backends also use
-	 * conventional indexed I/O for part of their register space.
-	 */
-	data->use_acpi_global_lock = gigabyte_dmi_valid && !acpi_disabled &&
-		res_io &&
-		(data->read == _it87_io_read || data->read == it87_io_read ||
-		 data->read == it87_h2ram_read || data->read == it87_ecio_read);
+	data->use_acpi_global_lock = it87_hwm_uses_global_lock(res_io,
+							     data->mmio,
+							     data->mmio_bridge,
+							     data->mmio_h2ram);
 	if (data->use_acpi_global_lock)
 		dev_info(dev, "Using ACPI Global Lock for indexed HWM I/O\n");
-#endif
 
 	/* Acquire HWM access while probing sensor blocks */
 	err = it87_access_begin(data);
@@ -7994,6 +8002,28 @@ static struct platform_driver it87_driver = {
 	.probe	= it87_probe,
 };
 
+static int __init it87_check_io_conflict(struct resource *res, bool global_lock)
+{
+	int err = acpi_check_resource_conflict(res);
+
+	if (!err)
+		return 0;
+
+	if (global_lock) {
+		pr_info("Allowing ACPI HWM I/O conflict for %pR with Global Lock\n",
+			res);
+		return 0;
+	}
+
+	if (ignore_resource_conflict) {
+		pr_warn("Ignoring ACPI resource conflict for %pR at user request\n",
+			res);
+		return 0;
+	}
+
+	return err;
+}
+
 static int __init it87_device_add(int index, unsigned short sio_address,
 				  phys_addr_t mmio_address,
 				  const struct it87_sio_data *sio_data)
@@ -8015,14 +8045,12 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 		res[nres].end   = sio_address + IT87_EC_OFFSET + IT87_EC_EXTENT - 1;
 		res[nres].flags = IORESOURCE_IO;
 
-		err = acpi_check_resource_conflict(&res[nres]);
+		err = it87_check_io_conflict(&res[nres],
+				it87_hwm_uses_global_lock(true, mmio_address,
+							  sio_data->mmio_bridge,
+							  sio_data->mmio_h2ram));
 		if (err)
-		{
-			if (dmi_data && dmi_data->skip_acpi_res)
-				pr_info("Ignoring expected ACPI resource conflict\n");
-			else if (!ignore_resource_conflict)
-				return err;
-		}
+			return err;
 
 		nres++;
 
@@ -8037,14 +8065,10 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 			io_ecio->end   = ECIO_CMD_STAT;
 			io_ecio->flags = IORESOURCE_IO;
 
-			err = acpi_check_resource_conflict(io_ecio);
+			/* ECIO mailbox locking by AML has not been established. */
+			err = it87_check_io_conflict(io_ecio, false);
 			if (err)
-			{
-				if (dmi_data && dmi_data->skip_acpi_res)
-					pr_info("Ignoring expected ACPI resource conflict for ECIO\n");
-				else if (!ignore_resource_conflict)
-					return err;
-			}
+				return err;
 
 			nres++;
 		}
@@ -8128,159 +8152,15 @@ static struct it87_dmi_data nvidia_fn68pt = {
 	.skip_pwm = BIT(1),
 };
 
-/*
- * On some Gigabyte boards sensors are marked as ACPI regions but not
- * really handled by ACPI calls, as they return no data.
- * Most commonly this is seen on boards with multiple ITE chips.
- * In this case we just ignore the failure and continue on.
- * This is effectively the same as the use of either
- *     acpi_enforce_resources=lax (kernel)
- * or
- *     ignore_resource_conflict=1 (it87)
- * but set programatically.
- */
-static struct it87_dmi_data it87_acpi_ignore = {
-	.skip_acpi_res = true,
-};
-
-#define IT87_DMI_MATCH_VND(vendor, name, cb, data) \
-	{ \
-		.callback = cb, \
-		.matches = { \
-			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, vendor), \
-			DMI_EXACT_MATCH(DMI_BOARD_NAME, name), \
-		}, \
-		.driver_data = data, \
-	}
-
-#define IT87_DMI_MATCH_GBT(name, cb, data) \
-	IT87_DMI_MATCH_VND("Gigabyte Technology Co., Ltd.", name, cb, data)
-
 static const struct dmi_system_id it87_dmi_table[] __initconst = {
-	IT87_DMI_MATCH_GBT("A320M-S2H V2-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E */
-	IT87_DMI_MATCH_GBT("AB350", it87_dmi_cb, NULL),
-		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("AX370", it87_dmi_cb, NULL),
-		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Q370M D3H GSM PLUS", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E */
-	IT87_DMI_MATCH_GBT("A520I AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("Z97X-Gaming G1", it87_dmi_cb, NULL),
-		/* ? + IT8790E */
-	IT87_DMI_MATCH_GBT("TRX40 DESIGNARE", it87_dmi_cb,
-			  &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("TRX40 AORUS XTREME", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z390 AORUS ULTRA-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X399 DESIGNARE EX-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X399 AORUS Gaming 7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8792E + H2RAM (7 fans) */
-	IT87_DMI_MATCH_GBT("X399 AORUS PRO-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B450 AORUS PRO-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z490 AORUS ELITE AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("B550 AORUS PRO AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B560I AORUS PRO AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ULTRA", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS XTREME", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 I AORUS PRO WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570S AERO G", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B650M GAMING X AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B660M DS3H DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X670 AORUS ELITE AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X670E AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87922E */
-	IT87_DMI_MATCH_GBT("H610M H DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("H610M S2H V2", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS ELITE AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X870I AORUS PRO ICE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT87952E + IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7 ICE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 GAMING WIFI6", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870E AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 EAGLE WIFI7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_VND("ASUSTeK COMPUTER INC.", "PRIME B350-PLUS",
-			   it87_dmi_cb, NULL),
-		/* IT8655E */
-	IT87_DMI_MATCH_VND("nVIDIA", "FN68PT", it87_dmi_cb, &nvidia_fn68pt),
+	{
+		.callback = it87_dmi_cb,
+		.matches = {
+			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, "nVIDIA"),
+			DMI_EXACT_MATCH(DMI_BOARD_NAME, "FN68PT"),
+		},
+		.driver_data = &nvidia_fn68pt,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(dmi, it87_dmi_table);
