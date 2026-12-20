@@ -454,6 +454,7 @@ enum it87_h2ram_smartfan_gen {
 
 /* H2RAM PWM feedback bytes for the three IT879x base channels. */
 static const u16 IT87_H2RAM_G23_PWM[] = { 0x911, 0x912, 0x913 };
+static const u16 IT87_H2RAM_G2_V1_PWM[] = { 0x921, 0x922, 0x923 };
 
 /* G3 tachometers are authoritative in H2RAM. */
 static const u16 IT87_H2RAM_G3_TACH_LSB[] = { 0x916, 0x918, 0x91a };
@@ -1085,6 +1086,7 @@ struct it87_data {
 
 	/* IT879x H2RAM SmartFan state. */
 	enum it87_h2ram_smartfan_gen h2ram_sf_gen;
+	bool h2ram_g2_v1;
 	u8 h2ram_smartfan_orig;
 	bool h2ram_smartfan_orig_valid;
 	u8 siv_fan_count;
@@ -1109,9 +1111,12 @@ struct it87_data {
 	bool pwm_state_saved[NUM_PWM];
 	u8 pwm_ctrl_saved[NUM_PWM];
 	u8 pwm_duty_saved[NUM_PWM];
-	u8 fan_shared_saved_mask;
+	u8 pwm_modified[NUM_PWM];
+	u8 pwm_ctrl_override[NUM_PWM];
 	u8 fan_ctl_saved_bits;
 	u8 fan_main_ctrl_saved_bits;
+	u8 fan_ctl_override_bits;
+	u8 fan_main_ctrl_override_bits;
 
 	/* Software ownership survives suspend while hardware is put back safe. */
 	u8 pwm_override_mask;
@@ -3255,9 +3260,9 @@ static bool it87_uses_h2ram_vectors(const struct it87_data *data, int nr)
 
 static bool it87_needs_extra_vector_disable(const struct it87_data *data)
 {
-	return gigabyte_platform_valid() &&
-	       (data->type == it8689 ||
-	        (data->type == it8688 && data->revision >= 0x02));
+	return (data->type == it8689 ||
+	        (data->type == it8688 && data->revision >= 0x02)) &&
+	       gigabyte_platform_valid();
 }
 
 static u16 it87_h2ram_vector_base(const struct it87_data *data, int nr)
@@ -3374,14 +3379,38 @@ static void it87_h2ram_release_control_if_idle(struct it87_data *data)
 		it87_h2ram_restore_global_snapshot(data, true);
 }
 
+/*
+ * Track only fields actually written during a temporary override. Legacy
+ * controllers have no separate manual-duty/Start PWM register.
+ */
+#define IT87_PWM_MOD_CTRL	BIT(0)
+#define IT87_PWM_MOD_DUTY	BIT(1)
+#define IT87_PWM_MOD_FAN_CTL	BIT(2)
+#define IT87_PWM_MOD_FAN_MAIN	BIT(3)
+
 static bool it87_uses_conventional_override(const struct it87_data *data,
 					     int nr)
 {
-	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
-		return nr >= 0 && nr < IT87_H2RAM_BASE_FANS;
+	if (nr < 0 || nr >= ARRAY_SIZE(IT87_REG_PWM) ||
+	    !(data->has_pwm & BIT(nr)))
+		return false;
 
-	return it87_needs_extra_vector_disable(data) &&
-	       nr >= 0 && nr < ARRAY_SIZE(IT87_REG_PWM);
+	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
+		return nr < IT87_H2RAM_BASE_FANS;
+
+	return data->h2ram_sf_gen == IT87_H2RAM_SF_NONE;
+}
+
+static bool it87_has_shared_fan_ctl(const struct it87_data *data, int nr)
+{
+	return nr < 3 && has_fanctl_onoff(data);
+}
+
+static bool it87_conventional_is_auto(const struct it87_data *data, int nr,
+					     u8 ctrl, u8 main_ctrl)
+{
+	return (ctrl & BIT(7)) &&
+	       (!it87_has_shared_fan_ctl(data, nr) || (main_ctrl & BIT(nr)));
 }
 
 static void it87_save_conventional_pwm(struct it87_data *data, int nr)
@@ -3392,9 +3421,11 @@ static void it87_save_conventional_pwm(struct it87_data *data, int nr)
 		return;
 
 	data->pwm_ctrl_saved[nr] = data->read(data, data->REG_PWM[nr]);
-	data->pwm_duty_saved[nr] = data->read(data, IT87_REG_PWM_DUTY[nr]);
+	if (has_newer_autopwm(data))
+		data->pwm_duty_saved[nr] =
+			data->read(data, IT87_REG_PWM_DUTY[nr]);
 
-	if (nr < 3 && has_fanctl_onoff(data)) {
+	if (it87_has_shared_fan_ctl(data, nr)) {
 		reg = data->read(data, IT87_REG_FAN_CTL);
 		data->fan_ctl_saved_bits &= ~BIT(nr);
 		data->fan_ctl_saved_bits |= reg & BIT(nr);
@@ -3402,84 +3433,186 @@ static void it87_save_conventional_pwm(struct it87_data *data, int nr)
 		reg = data->read(data, IT87_REG_FAN_MAIN_CTRL);
 		data->fan_main_ctrl_saved_bits &= ~BIT(nr);
 		data->fan_main_ctrl_saved_bits |= reg & BIT(nr);
-		data->fan_shared_saved_mask |= BIT(nr);
 	}
 
+	data->pwm_modified[nr] = 0;
 	data->pwm_state_saved[nr] = true;
+}
+
+static void it87_write_shared_pwm_bit(struct it87_data *data, int nr,
+					    u8 reg, u8 bits)
+{
+	u8 val = data->read(data, reg);
+
+	val &= ~BIT(nr);
+	val |= bits & BIT(nr);
+	data->write(data, reg, val);
+
+	if (reg == IT87_REG_FAN_CTL)
+		data->fan_ctl = val;
+	else
+		data->fan_main_ctrl = val;
+}
+
+static void it87_override_shared_pwm_bit(struct it87_data *data, int nr,
+					       u8 reg, bool set)
+{
+	u8 *bits;
+	u8 flag;
+
+	if (reg == IT87_REG_FAN_CTL) {
+		bits = &data->fan_ctl_override_bits;
+		flag = IT87_PWM_MOD_FAN_CTL;
+	} else {
+		bits = &data->fan_main_ctrl_override_bits;
+		flag = IT87_PWM_MOD_FAN_MAIN;
+	}
+
+	*bits &= ~BIT(nr);
+	if (set)
+		*bits |= BIT(nr);
+
+	it87_write_shared_pwm_bit(data, nr, reg, *bits);
+	data->pwm_modified[nr] |= flag;
+}
+
+static void it87_override_pwm_ctrl(struct it87_data *data, int nr, u8 ctrl)
+{
+	data->write(data, data->REG_PWM[nr], ctrl);
+	data->pwm_ctrl[nr] = ctrl;
+	data->pwm_ctrl_override[nr] = ctrl;
+	data->pwm_modified[nr] |= IT87_PWM_MOD_CTRL;
+}
+
+static void it87_override_pwm_duty(struct it87_data *data, int nr, u8 duty)
+{
+	if (has_newer_autopwm(data)) {
+		data->write(data, IT87_REG_PWM_DUTY[nr], duty);
+		data->pwm_modified[nr] |= IT87_PWM_MOD_DUTY;
+	} else {
+		it87_override_pwm_ctrl(data, nr, duty);
+	}
+
+	data->pwm_duty[nr] = duty;
+	data->pwm_override_duty[nr] = duty;
+}
+
+/*
+ * Restore or replay exactly the fields changed by the override. For an
+ * on/off-mode target, switch to on/off before writing the PWM registers.
+ * Otherwise prepare Start PWM and the control byte before the shared mode
+ * bit. Always preserve the other channels and unrelated shared bits.
+ */
+static void it87_write_conventional_state(struct it87_data *data, int nr,
+					 u8 ctrl, u8 duty, u8 fan_ctl,
+					 u8 fan_main)
+{
+	u8 changed = data->pwm_modified[nr];
+	bool onoff = (changed & IT87_PWM_MOD_FAN_MAIN) &&
+		     !(fan_main & BIT(nr));
+
+	if (onoff) {
+		if (changed & IT87_PWM_MOD_FAN_CTL)
+			it87_write_shared_pwm_bit(data, nr, IT87_REG_FAN_CTL,
+						  fan_ctl);
+		it87_write_shared_pwm_bit(data, nr, IT87_REG_FAN_MAIN_CTRL,
+					  fan_main);
+	}
+
+	if (changed & IT87_PWM_MOD_DUTY) {
+		data->write(data, IT87_REG_PWM_DUTY[nr], duty);
+		data->pwm_duty[nr] = duty;
+	}
+	if (changed & IT87_PWM_MOD_CTRL) {
+		data->write(data, data->REG_PWM[nr], ctrl);
+		data->pwm_ctrl[nr] = ctrl;
+		if (has_newer_autopwm(data) || (ctrl & BIT(7)))
+			data->pwm_temp_map[nr] = temp_map_from_reg(data, ctrl);
+		else
+			data->pwm_duty[nr] = ctrl & 0x7f;
+	}
+
+	if (!onoff) {
+		if (changed & IT87_PWM_MOD_FAN_CTL)
+			it87_write_shared_pwm_bit(data, nr, IT87_REG_FAN_CTL,
+						  fan_ctl);
+		if (changed & IT87_PWM_MOD_FAN_MAIN)
+			it87_write_shared_pwm_bit(data, nr, IT87_REG_FAN_MAIN_CTRL,
+						  fan_main);
+	}
+
+	data->valid = false;
 }
 
 static void it87_restore_conventional_pwm(struct it87_data *data, int nr,
 						   bool release)
 {
-	u8 reg;
-
 	if (!data->pwm_state_saved[nr])
 		return;
 
-	/* Restore Start PWM before restoring the automatic-mode control byte. */
-	data->write(data, IT87_REG_PWM_DUTY[nr], data->pwm_duty_saved[nr]);
-	data->write(data, data->REG_PWM[nr], data->pwm_ctrl_saved[nr]);
-
-	if (nr < 3 && (data->fan_shared_saved_mask & BIT(nr))) {
-		reg = data->read(data, IT87_REG_FAN_CTL);
-		reg &= ~BIT(nr);
-		reg |= data->fan_ctl_saved_bits & BIT(nr);
-		data->write(data, IT87_REG_FAN_CTL, reg);
-		if (release)
-			data->fan_ctl = reg;
-
-		reg = data->read(data, IT87_REG_FAN_MAIN_CTRL);
-		reg &= ~BIT(nr);
-		reg |= data->fan_main_ctrl_saved_bits & BIT(nr);
-		data->write(data, IT87_REG_FAN_MAIN_CTRL, reg);
-		if (release)
-			data->fan_main_ctrl = reg;
-	}
-
+	it87_write_conventional_state(data, nr, data->pwm_ctrl_saved[nr],
+				     data->pwm_duty_saved[nr],
+				     data->fan_ctl_saved_bits,
+				     data->fan_main_ctrl_saved_bits);
 	if (release) {
-		data->pwm_ctrl[nr] = data->pwm_ctrl_saved[nr];
-		data->pwm_duty[nr] = data->pwm_duty_saved[nr];
 		data->pwm_state_saved[nr] = false;
-		data->fan_shared_saved_mask &= ~BIT(nr);
+		data->pwm_modified[nr] = 0;
 	}
 }
 
-static void it87_apply_conventional_override(struct it87_data *data, int nr,
-						      u8 mode, u8 pwm)
+static void it87_reapply_conventional_pwm(struct it87_data *data, int nr)
 {
-	u8 ctrl;
-	u8 reg;
+	it87_write_conventional_state(data, nr, data->pwm_ctrl_override[nr],
+				     data->pwm_override_duty[nr],
+				     data->fan_ctl_override_bits,
+				     data->fan_main_ctrl_override_bits);
+}
 
-	if (mode == 0 && nr < 3 && has_fanctl_onoff(data)) {
-		reg = data->read(data, IT87_REG_FAN_CTL) | BIT(nr);
-		data->write(data, IT87_REG_FAN_CTL, reg);
-		data->fan_ctl = reg;
-
-		reg = data->read(data, IT87_REG_FAN_MAIN_CTRL) & ~BIT(nr);
-		data->write(data, IT87_REG_FAN_MAIN_CTRL, reg);
-		data->fan_main_ctrl = reg;
+static void it87_apply_conventional_override(struct it87_data *data, int nr,
+					     u8 mode, u8 pwm)
+{
+	if (mode == 0 && it87_has_shared_fan_ctl(data, nr)) {
+		it87_override_shared_pwm_bit(data, nr, IT87_REG_FAN_CTL, true);
+		it87_override_shared_pwm_bit(data, nr, IT87_REG_FAN_MAIN_CTRL,
+					    false);
 		return;
 	}
 
 	if (mode == 0)
 		pwm = pwm_to_reg(data, 0xff);
 
-	data->write(data, IT87_REG_PWM_DUTY[nr], pwm);
-	data->pwm_duty[nr] = pwm;
-
+	it87_override_pwm_duty(data, nr, pwm);
 	if (has_newer_autopwm(data))
-		ctrl = data->pwm_ctrl_saved[nr] & 0x7f;
-	else
-		ctrl = pwm;
+		it87_override_pwm_ctrl(data, nr,
+				       data->pwm_ctrl_saved[nr] & ~BIT(7));
 
-	data->write(data, data->REG_PWM[nr], ctrl);
-	data->pwm_ctrl[nr] = ctrl;
+	if (it87_has_shared_fan_ctl(data, nr))
+		it87_override_shared_pwm_bit(data, nr, IT87_REG_FAN_MAIN_CTRL,
+					    true);
+}
 
-	if (nr < 3 && has_fanctl_onoff(data)) {
-		reg = data->read(data, IT87_REG_FAN_MAIN_CTRL) | BIT(nr);
-		data->write(data, IT87_REG_FAN_MAIN_CTRL, reg);
-		data->fan_main_ctrl = reg;
+/* An explicit request for automatic mode, not a temporary software override. */
+static void it87_enable_conventional_auto(struct it87_data *data, int nr)
+{
+	u8 ctrl = data->pwm_ctrl[nr];
+
+	if (!(ctrl & BIT(7))) {
+		if (has_newer_autopwm(data))
+			ctrl = temp_map_to_reg(data, nr, data->pwm_temp_map[nr]);
+		else
+			ctrl = (data->pwm_temp_map[nr] & data->pwm_temp_map_mask)
+				<< data->pwm_temp_map_shift;
+
+		ctrl |= BIT(7);
+		data->write(data, data->REG_PWM[nr], ctrl);
+		data->pwm_ctrl[nr] = ctrl;
 	}
+
+	if (it87_has_shared_fan_ctl(data, nr))
+		it87_write_shared_pwm_bit(data, nr, IT87_REG_FAN_MAIN_CTRL,
+					  BIT(nr));
+
+	data->valid = false;
 }
 
 static void it87_h2ram_save_vector(struct it87_data *data, int nr)
@@ -3633,7 +3766,7 @@ static void it87_restore_overrides_to_firmware(struct it87_data *data,
 
 		if (it87_uses_h2ram_vectors(data, i)) {
 			it87_h2ram_restore_vector(data, i, release);
-		} else if (it87_uses_conventional_override(data, i)) {
+		} else if (data->pwm_state_saved[i]) {
 			it87_restore_conventional_pwm(data, i, release);
 			it87_restore_extra_vectors(data, i, release);
 		}
@@ -3666,11 +3799,9 @@ static void it87_reapply_overrides(struct it87_data *data)
 		if (it87_uses_h2ram_vectors(data, i)) {
 			it87_h2ram_set_manual(data, i, data->pwm_override_duty[i]);
 			data->h2ram_pwm_mode[i] = data->pwm_override_mode[i];
-		} else if (it87_uses_conventional_override(data, i)) {
-			it87_apply_conventional_override(data, i,
-						 data->pwm_override_mode[i],
-						 data->pwm_override_duty[i]);
+		} else if (data->pwm_state_saved[i]) {
 			it87_disable_extra_vectors(data, i);
+			it87_reapply_conventional_pwm(data, i);
 		}
 	}
 
@@ -3700,6 +3831,9 @@ static void it87_update_pwm_ctrl(struct it87_data *data, int nr)
 		if (data->pwm_override_mask & BIT(nr))
 			data->pwm_duty[nr] =
 				data->read(data, it87_h2ram_vector_base(data, nr) + 4);
+		else if (data->h2ram_g2_v1)
+			data->pwm_duty[nr] =
+				data->read(data, IT87_H2RAM_G2_V1_PWM[nr]);
 		else if (!it87_is_it57xx_channel(data, nr))
 			data->pwm_duty[nr] =
 				data->read(data, IT87_H2RAM_G23_PWM[nr]);
@@ -3780,7 +3914,7 @@ static void it87_restore_firmware_state(void *arg)
 	struct it87_data *data = arg;
 	int err;
 
-	if (data->pwm_override_mask) {
+	if (data->pwm_override_mask && !data->suspend_defaults_restored) {
 		err = it87_lock(data);
 		if (err) {
 			pr_warn("unable to restore firmware fan state during teardown: %d\n",
@@ -4544,17 +4678,18 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 	if (kstrtol(buf, 10, &val) < 0 || val < 0 || val > 2)
 		return -EINVAL;
 
-	/* Snapshot-backed controllers restore firmware state instead of rebuilding it. */
-	if (val == 2) {
-		if (!it87_uses_h2ram_vectors(data, nr) &&
-		    !it87_uses_conventional_override(data, nr) &&
-		    check_trip_points(dev, nr) < 0)
-			return -EINVAL;
-	}
+	if (!it87_uses_h2ram_vectors(data, nr) &&
+	    !it87_uses_conventional_override(data, nr))
+		return -EINVAL;
 
 	err = it87_lock(data);
 	if (err)
 		return err;
+
+	if (data->suspend_defaults_restored) {
+		it87_unlock(data);
+		return -EBUSY;
+	}
 
 	it87_update_pwm_ctrl(data, nr);
 
@@ -4592,85 +4727,62 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 		return count;
 	}
 
-	if (it87_uses_conventional_override(data, nr)) {
-		if (val == 2) {
-			it87_restore_conventional_pwm(data, nr, true);
-			/* Extra vectors are enabled only after the primary state is safe. */
-			it87_restore_extra_vectors(data, nr, true);
-			data->pwm_override_mask &= ~BIT(nr);
-			if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
-				it87_h2ram_release_control_if_idle(data);
-		} else {
-			it87_save_conventional_pwm(data, nr);
-			it87_disable_extra_vectors(data, nr);
+	if (val == 2) {
+		bool have_snapshot = data->pwm_state_saved[nr];
+		bool saved_auto = have_snapshot &&
+			it87_conventional_is_auto(data, nr,
+						  data->pwm_ctrl_saved[nr],
+						  data->fan_main_ctrl_saved_bits);
+		bool h2ram_g1 = data->h2ram_sf_gen == IT87_H2RAM_SF_G1;
 
-			pwm = val == 0 ? pwm_to_reg(data, 0xff) : data->pwm_duty[nr];
-			data->pwm_override_mask |= BIT(nr);
-			data->pwm_override_mode[nr] = val;
-			data->pwm_override_duty[nr] = pwm;
-			it87_apply_conventional_override(data, nr, val, pwm);
+		if (it87_has_shared_fan_ctl(data, nr))
+			data->fan_main_ctrl =
+				data->read(data, IT87_REG_FAN_MAIN_CTRL);
 
-			/* G1 changes 0x947 only after its EC override is programmed. */
-			if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
-				it87_h2ram_take_control(data);
+		/* No takeover to undo; leave an already-automatic channel alone. */
+		if (!have_snapshot && !h2ram_g1 &&
+		    it87_conventional_is_auto(data, nr, data->pwm_ctrl[nr],
+					      data->fan_main_ctrl))
+			goto unlock_enable;
+
+		/*
+		 * Reinstating a saved automatic configuration needs no rebuilt
+		 * curve. An explicit transition from a previously nonautomatic
+		 * state must still validate its trip points.
+		 */
+		if (!saved_auto && !h2ram_g1 && check_trip_points(dev, nr) < 0) {
+			it87_unlock(data);
+			return -EINVAL;
 		}
 
-		it87_unlock(data);
-		return count;
-	}
+		it87_restore_conventional_pwm(data, nr, true);
+		if (!h2ram_g1 &&
+		    !it87_conventional_is_auto(data, nr, data->pwm_ctrl[nr],
+					      data->fan_main_ctrl))
+			it87_enable_conventional_auto(data, nr);
 
-	if (val == 0) {
-		if (nr < 3 && has_fanctl_onoff(data)) {
-			int tmp;
-			/* make sure the fan is on when in on/off mode */
-			tmp = data->read(data, IT87_REG_FAN_CTL);
-			data->write(data, IT87_REG_FAN_CTL, tmp | BIT(nr));
-			/* set on/off mode */
-			data->fan_main_ctrl &= ~BIT(nr);
-			data->write(data, IT87_REG_FAN_MAIN_CTRL,
-				    data->fan_main_ctrl);
-		} else {
-			u8 ctrl;
+		/* Extra vectors are enabled only after the primary state is safe. */
+		it87_restore_extra_vectors(data, nr, true);
+		data->pwm_override_mask &= ~BIT(nr);
 
-			/* No on/off mode, set maximum pwm value */
-			data->pwm_duty[nr] = pwm_to_reg(data, 0xff);
-			data->write(data, IT87_REG_PWM_DUTY[nr],
-				    data->pwm_duty[nr]);
-			/* and set manual mode */
-			if (has_newer_autopwm(data)) {
-				ctrl = temp_map_to_reg(data, nr,
-						       data->pwm_temp_map[nr]);
-				ctrl &= 0x7f;
-			} else {
-				ctrl = data->pwm_duty[nr];
-			}
-			data->pwm_ctrl[nr] = ctrl;
-			data->write(data, data->REG_PWM[nr], ctrl);
-		}
+		if (h2ram_g1)
+			it87_h2ram_release_control_if_idle(data);
 	} else {
-		u8 ctrl;
+		it87_save_conventional_pwm(data, nr);
+		it87_disable_extra_vectors(data, nr);
 
-		if (has_newer_autopwm(data)) {
-			ctrl = temp_map_to_reg(data, nr,
-					       data->pwm_temp_map[nr]);
-			if (val == 1)
-				ctrl &= 0x7f;
-			else
-				ctrl |= 0x80;
-		} else {
-			ctrl = (val == 1 ? data->pwm_duty[nr] : 0x80);
-		}
-		data->pwm_ctrl[nr] = ctrl;
-		data->write(data, data->REG_PWM[nr], ctrl);
+		pwm = val == 0 ? pwm_to_reg(data, 0xff) : data->pwm_duty[nr];
+		data->pwm_override_mask |= BIT(nr);
+		data->pwm_override_mode[nr] = val;
+		it87_apply_conventional_override(data, nr, val, pwm);
 
-		if (has_fanctl_onoff(data) && nr < 3) {
-			/* set SmartGuardian mode */
-			data->fan_main_ctrl |= BIT(nr);
-			data->write(data, IT87_REG_FAN_MAIN_CTRL,
-				    data->fan_main_ctrl);
-		}
+		/* G1 changes 0x947 only after its EC override is programmed. */
+		if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
+			it87_h2ram_take_control(data);
+		data->valid = false;
 	}
 
+unlock_enable:
 	it87_unlock(data);
 	return count;
 }
@@ -4687,9 +4799,18 @@ static ssize_t set_pwm(struct device *dev, struct device_attribute *attr,
 	if (kstrtol(buf, 10, &val) < 0 || val < 0 || val > 255)
 		return -EINVAL;
 
+	if (!it87_uses_h2ram_vectors(data, nr) &&
+	    !it87_uses_conventional_override(data, nr))
+		return -EINVAL;
+
 	err = it87_lock(data);
 	if (err)
 		return err;
+
+	if (data->suspend_defaults_restored) {
+		count = -EBUSY;
+		goto unlock;
+	}
 
 	if (it87_uses_h2ram_vectors(data, nr)) {
 		if (data->h2ram_pwm_mode[nr] != 1) {
@@ -4704,44 +4825,58 @@ static ssize_t set_pwm(struct device *dev, struct device_attribute *attr,
 		goto unlock;
 	}
 
-	if (it87_uses_conventional_override(data, nr) &&
-	    (data->pwm_override_mask & BIT(nr))) {
+	if (data->pwm_override_mask & BIT(nr)) {
 		if (data->pwm_override_mode[nr] != 1) {
 			count = -EBUSY;
 			goto unlock;
 		}
 
-		data->pwm_duty[nr] = pwm_to_reg(data, val);
-		data->write(data, IT87_REG_PWM_DUTY[nr], data->pwm_duty[nr]);
-		data->pwm_override_duty[nr] = data->pwm_duty[nr];
+		/* Do not overwrite Start PWM if firmware has retaken control. */
+		if (data->read(data, data->REG_PWM[nr]) & BIT(7)) {
+			count = -EBUSY;
+			goto unlock;
+		}
+		if (it87_has_shared_fan_ctl(data, nr) &&
+		    !(data->read(data, IT87_REG_FAN_MAIN_CTRL) & BIT(nr))) {
+			count = -EBUSY;
+			goto unlock;
+		}
+
+		it87_override_pwm_duty(data, nr, pwm_to_reg(data, val));
 		goto unlock;
 	}
 
 	it87_update_pwm_ctrl(data, nr);
-	if (has_newer_autopwm(data)) {
+	if (data->pwm_ctrl[nr] & BIT(7)) {
 		/*
-		 * If we are in automatic mode, the PWM duty cycle register
-		 * is read-only so we can't write the value.
+		 * Legacy controllers allow staging a duty in software before
+		 * selecting manual mode. No register is modified in that case.
 		 */
-		if (data->pwm_ctrl[nr] & 0x80) {
+		if (has_newer_autopwm(data))
 			count = -EBUSY;
-			goto unlock;
-		}
-		data->pwm_duty[nr] = pwm_to_reg(data, val);
-		data->write(data, IT87_REG_PWM_DUTY[nr],
-			    data->pwm_duty[nr]);
-	} else {
-		data->pwm_duty[nr] = pwm_to_reg(data, val);
-		/*
-		 * If we are in manual mode, write the duty cycle immediately;
-		 * otherwise, just store it for later use.
-		 */
-		if (!(data->pwm_ctrl[nr] & 0x80)) {
-			data->pwm_ctrl[nr] = data->pwm_duty[nr];
-			data->write(data, data->REG_PWM[nr],
-				    data->pwm_ctrl[nr]);
-		}
+		else
+			data->pwm_duty[nr] = pwm_to_reg(data, val);
+		goto unlock;
 	}
+
+	/*
+	 * A channel may already be in manual mode at probe. Snapshot before
+	 * the first direct write and retain its manual-mode state for resume.
+	 */
+	if (it87_has_shared_fan_ctl(data, nr) &&
+	    !(data->read(data, IT87_REG_FAN_MAIN_CTRL) & BIT(nr))) {
+		count = -EBUSY;
+		goto unlock;
+	}
+
+	it87_save_conventional_pwm(data, nr);
+	it87_disable_extra_vectors(data, nr);
+	data->pwm_override_mask |= BIT(nr);
+	data->pwm_override_mode[nr] = 1;
+	it87_apply_conventional_override(data, nr, 1, pwm_to_reg(data, val));
+	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
+		it87_h2ram_take_control(data);
+	data->valid = false;
 unlock:
 	it87_unlock(data);
 	return count;
@@ -4822,15 +4957,33 @@ static ssize_t set_pwm_temp_map(struct device *dev,
 	if (err)
 		return err;
 
+	if (data->suspend_defaults_restored) {
+		it87_unlock(data);
+		return -EBUSY;
+	}
+
 	it87_update_pwm_ctrl(data, nr);
 	data->pwm_temp_map[nr] = map;
+
 	/*
-	 * If we are in automatic mode, write the temp mapping immediately;
-	 * otherwise, just store it for later use.
+	 * Temperature selection is an explicit configuration change, not
+	 * part of the temporary override. Preserve it in the snapshot
+	 * whenever that control byte contains a temperature selection.
 	 */
-	if (data->pwm_ctrl[nr] & 0x80) {
+	if (data->pwm_state_saved[nr] &&
+	    (has_newer_autopwm(data) || (data->pwm_ctrl_saved[nr] & BIT(7)))) {
+		data->pwm_ctrl_saved[nr] &=
+			~(data->pwm_temp_map_mask << data->pwm_temp_map_shift);
+		data->pwm_ctrl_saved[nr] |= map << data->pwm_temp_map_shift;
+	}
+
+	/* Legacy manual control uses these bits for duty, not temperature. */
+	if ((data->pwm_ctrl[nr] & BIT(7)) ||
+	    (data->pwm_state_saved[nr] && has_newer_autopwm(data))) {
 		data->pwm_ctrl[nr] = temp_map_to_reg(data, nr, map);
 		data->write(data, data->REG_PWM[nr], data->pwm_ctrl[nr]);
+		if (data->pwm_modified[nr] & IT87_PWM_MOD_CTRL)
+			data->pwm_ctrl_override[nr] = data->pwm_ctrl[nr];
 	}
 	it87_unlock(data);
 	return count;
@@ -4871,11 +5024,22 @@ static ssize_t set_auto_pwm(struct device *dev, struct device_attribute *attr,
 	if (err)
 		return err;
 
+	/* Start PWM cannot be edited while its register holds an override. */
+	if (has_newer_autopwm(data) &&
+	    (data->pwm_modified[nr] & IT87_PWM_MOD_DUTY)) {
+		it87_unlock(data);
+		return -EBUSY;
+	}
+
 	data->auto_pwm[nr][point] = pwm_to_reg(data, val);
-	if (has_newer_autopwm(data))
+	if (has_newer_autopwm(data)) {
 		regaddr = IT87_REG_AUTO_TEMP(nr, 3);
-	else
+		/* An on/off override may have saved but not modified Start PWM. */
+		if (data->pwm_state_saved[nr])
+			data->pwm_duty_saved[nr] = data->auto_pwm[nr][point];
+	} else {
 		regaddr = IT87_REG_AUTO_PWM(nr, point);
+	}
 	data->write(data, regaddr, data->auto_pwm[nr][point]);
 	it87_unlock(data);
 	return count;
@@ -6945,6 +7109,7 @@ static void it87_detect_h2ram_smartfan(struct device *dev,
 		   (g23_minor == 0x01 || g23_minor == 0x03 ||
 		    g23_minor == 0x04) && data->type == it8792) {
 		data->h2ram_sf_gen = IT87_H2RAM_SF_G2;
+		data->h2ram_g2_v1 = g23_minor == 0x01;
 	} else {
 		g1_major = data->read(data, IT87_H2RAM_G1_MAJOR);
 		g1_minor = data->read(data, IT87_H2RAM_G1_MINOR);
@@ -7600,7 +7765,7 @@ static int it87_suspend(struct device *dev)
 	if (err)
 		return err;
 
-	if (data->pwm_override_mask) {
+	if (data->pwm_override_mask && !data->suspend_defaults_restored) {
 		/*
 		 * Hardware leaves suspend owned by firmware.  Keep all snapshots and
 		 * desired software values in memory so a successful resume can retake
