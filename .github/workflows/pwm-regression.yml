@@ -1,0 +1,24 @@
+name: PWM regression
+
+on:
+  push:
+    branches:
+      - 'qa/**'
+
+permissions:
+  contents: read
+
+jobs:
+  pwm:
+    if: github.repository == 'TsunamiMommy/it87'
+    name: PWM mock (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and execute driver helpers
+        run: python3 tests/test-pwm.py it87.c --cc "${{ matrix.cc }}" --sanitize
