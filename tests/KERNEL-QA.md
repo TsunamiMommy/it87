@@ -57,6 +57,7 @@ using that token generally do not trigger further workflow runs.
 | Suite | Complete kernel builds (jobs) | Distro header jobs | Mock jobs |
 | --- | ---: | ---: | ---: |
 | smoke | 3 | 1 | 2 |
+| legacy-clang | 2 | 1 | 2 |
 | baseline | 52 | 3 | 2 |
 | extended | 93 | 3 | 2 |
 | all | 145 | 3 | 2 |
@@ -70,6 +71,8 @@ Start with smoke; the larger suites are opt-in and can consume substantial
 CI time and storage.
 
 - Smoke: v6.0, exact v6.10.11, v7.3 (GCC), Ubuntu headers.
+- Legacy-clang: v6.0 and v6.1 (Clang), plus Ubuntu headers and mocks.
+  Use this suite to verify the old LLVM fixture without a full baseline run.
 - Baseline: v6.0 through v6.19, v6.10.11, and v7.0 through v7.4,
   each using GCC and Clang; Ubuntu, Debian stable, and Fedora headers.
 - Extended: selected versions including API transition boundaries,
@@ -87,6 +90,15 @@ unrealized config fixtures are reported separately from module failures.
 Some experimental profiles may expose preexisting unsupported configurations.
 Do not report them as passing unless the requested configuration was
 actually realized and the external module linked.
+
+The x86-64 Clang fixtures for v6.0 and v6.1 explicitly enable SGX and
+its crypto dependencies. v6.1 additionally enables guest support and
+x2APIC to satisfy its SGX dependencies. Those kernels unconditionally
+list the SGX entry point in their vDSO linker script, which modern LLD
+rejects when SGX is disabled (fixed in v6.2). All requested settings
+are verified after Kconfig resolution. GCC, newer kernels and 32-bit
+profiles are unchanged; the kernel sources and linker validation are
+also unchanged. No SGX hardware is required to compile the kernel.
 
 The trimmed-export tests use an actual full kernel rebuild, not an
 edited Module.symvers. All normal module imports (except the selected

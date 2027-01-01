@@ -38,6 +38,26 @@ def validate_config(path, expected):
         raise RuntimeError(f"Kconfig did not realize requested profile (expected, actual): {wrong}")
 
 
+def source_config(tag, compiler, profile, matrix=MATRIX):
+    """Return the config fragment and the effective settings to verify."""
+    settings = matrix["profiles"][profile]
+    arch = settings.get("arch", "x86_64")
+    config = dict(matrix["base_config"], **settings["config"])
+    expected = dict(matrix["base_expected"], **settings["expected"])
+    config["64BIT"] = "n" if arch == "i386" else "y"
+    expected["64BIT"] = config["64BIT"]
+
+    # Linux 6.0/6.1 unconditionally version the SGX entry in their x86-64
+    # vDSO linker script. Modern LLD rejects it if SGX is not built.
+    # Enable its real Kconfig dependencies only on the affected builds.
+    # No kernel source edits or undefined-version linker flags.
+    if compiler == "clang" and arch == "x86_64":
+        legacy = matrix["legacy_clang_config"].get(tag, {})
+        config.update(legacy)
+        expected.update(legacy)
+    return config, expected
+
+
 def symbol_table(path):
     if not path.is_file() or not path.stat().st_size:
         raise RuntimeError(f"Missing/empty real kernel symbol table: {path}")
@@ -155,10 +175,7 @@ class Runner:
             make += ["LLVM=1"]
         self.run("compiler-version", [compiler, "--version"])
         fragment = work / "required.config"
-        config = dict(MATRIX["base_config"], **profile["config"])
-        expected = dict(MATRIX["base_expected"], **profile["expected"])
-        config["64BIT"] = "n" if arch == "i386" else "y"
-        expected["64BIT"] = config["64BIT"]
+        config, expected = source_config(args.tag, compiler, args.profile)
         fragment.write_text("".join(f"CONFIG_{k}={v}\n" if v != "n" else
                                     f"# CONFIG_{k} is not set\n" for k, v in config.items()))
         shutil.copyfile(fragment, self.logs / "required.config")

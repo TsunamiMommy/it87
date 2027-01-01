@@ -28,6 +28,22 @@
     "v7.3",
     "v7.4"
   ],
+  "legacy_clang_config": {
+    "v6.0": {
+      "CPU_SUP_INTEL": "y",
+      "CRYPTO": "y",
+      "CRYPTO_SHA256": "y",
+      "X86_SGX": "y"
+    },
+    "v6.1": {
+      "CPU_SUP_INTEL": "y",
+      "CRYPTO": "y",
+      "CRYPTO_SHA256": "y",
+      "HYPERVISOR_GUEST": "y",
+      "X86_X2APIC": "y",
+      "X86_SGX": "y"
+    }
+  },
   "smoke_tags": [
     "v6.0",
     "v6.10.11",

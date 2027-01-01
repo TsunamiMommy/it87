@@ -7,7 +7,7 @@ import pathlib
 import re
 
 HERE = pathlib.Path(__file__).resolve().parent
-SUITES = ("smoke", "baseline", "extended", "all")
+SUITES = ("smoke", "legacy-clang", "baseline", "extended", "all")
 REPOS = ("TsunamiMommy/it87", "frankcrawford/it87")
 
 
@@ -34,6 +34,9 @@ def plan(request, matrix):
     if suite == "smoke":
         for tag in matrix["smoke_tags"]:
             add(tag, "gcc")
+    if suite == "legacy-clang":
+        for tag in matrix["legacy_clang_config"]:
+            add(tag, "clang")
     if suite in ("baseline", "all"):
         for tag in matrix["baseline_tags"]:
             for cc in ("gcc", "clang"):
@@ -51,7 +54,7 @@ def plan(request, matrix):
         for tag in matrix["random_tags"]:
             for i in range(matrix["random_count_per_tag"]):
                 add(tag, "gcc", "randconfig", seed + i)
-    distros = matrix["distros"][:1] if suite == "smoke" else matrix["distros"]
+    distros = matrix["distros"][:1] if suite in ("smoke", "legacy-clang") else matrix["distros"]
     if len({job["name"] for job in jobs}) != len(jobs) or not 1 <= len(jobs) <= 250:
         raise ValueError("Duplicate or oversized matrix")
     return {"driver_repo": repo, "driver_sha": sha, "suite": suite,
