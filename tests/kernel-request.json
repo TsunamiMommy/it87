@@ -1,6 +1,6 @@
 {
   "driver_repo": "TsunamiMommy/it87",
   "driver_sha": "f752a0f7534697ba61b0a726e1795bf2cd747703",
-  "suite": "smoke",
+  "suite": "baseline",
   "seed": 20270101
 }
