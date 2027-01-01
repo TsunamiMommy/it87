@@ -9,7 +9,7 @@ import re
 HERE = pathlib.Path(__file__).resolve().parent
 SUITES = ("smoke", "legacy-clang", "baseline", "extended", "all")
 REPOS = ("TsunamiMommy/it87", "frankcrawford/it87")
-CURVE_ABIS = ("base", "vectors")
+CURVE_ABIS = ("base", "vectors", "coordinates")
 
 
 def plan(request, matrix):
@@ -24,7 +24,7 @@ def plan(request, matrix):
     if suite not in SUITES or type(seed) is not int or not 0 <= seed <= 2**31 - 10:
         raise ValueError("Invalid suite or random seed")
     if curve_abi not in CURVE_ABIS:
-        raise ValueError("Curve ABI must be base or vectors")
+        raise ValueError("Curve ABI must be base, vectors or coordinates")
     jobs = []
 
     def add(tag, cc, profile="standard", rng_seed=0):

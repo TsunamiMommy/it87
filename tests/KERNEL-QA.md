@@ -20,7 +20,7 @@ git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fixes 
 To test a different already-pushed branch or an exact commit:
 
 ```sh
-git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fan-curve-control baseline vectors
+git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fan-curve-control baseline coordinates
 git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fixes extended base 314159
 ```
 
@@ -29,15 +29,21 @@ the expected interface deliberately:
 
 - `base`: pre-expanded-curve ABI (including fixes based on the
   vector-control revert). Run the complete PWM regression.
-- `vectors`: revisions expected to expose the expanded curve ABI.
-  Run the PWM regression and the advanced vector/sysfs regression.
+- `vectors`: the original expanded vector ABI, without staged coordinates.
+  Run the PWM regression and the raw vector/sysfs regression.
+- `coordinates`: staged automatic curve programming and the point editor,
+  as on `fan-curve-control`. Run all PWM, raw vector and coordinate
+  regressions, including draft readback, source masks, point compilation
+  and activation/recovery.
 
 The request records this choice alongside the immutable driver SHA.
-The queue helper and CI planner reject a base request if expanded curve
-markers are present, and reject a vectors request if they are absent,
-before scheduling kernel builds. The mock runner repeats that check and never
-falls back to the PWM-only test after a failed vector test. Tests for a
-changed curve ABI must be updated explicitly rather than skipped.
+The queue helper and CI planner verify the expected ABI before
+scheduling kernel builds. Base requests reject expanded curve markers.
+Vector-only requests reject coordinate markers, and coordinate
+requests require both sets of markers. The mock runner repeats
+these checks and never falls back to an older suite after a failed
+test. Tests for a changed curve ABI must be updated explicitly rather
+than skipped.
 Historical requests and commands that omit the ABI retain the vectors
 requirement; a numeric third argument still selects the old seed syntax.
 
@@ -186,9 +192,12 @@ Test the exact source with the same ABI contract as the CI request:
 ```sh
 python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi base --cc gcc --sanitize
 python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi vectors --cc clang --sanitize
+python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi coordinates --cc gcc --sanitize
+python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi coordinates --cc clang --sanitize
 ```
 
-Use one command appropriate to the revision, not both.
+Choose the ABI appropriate to the revision; run both compilers for full
+mock coverage.
 
 ## Validation and scope
 

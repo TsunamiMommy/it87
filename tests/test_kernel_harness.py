@@ -24,7 +24,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_curve_abi_request(self):
         plan = planner["plan"]
-        for abi in ("base", "vectors"):
+        for abi in ("base", "vectors", "coordinates"):
             self.assertEqual(plan(dict(REQUEST, curve_abi=abi), MATRIX)["curve_abi"], abi)
         old = dict(REQUEST)
         old.pop("curve_abi", None)
@@ -34,18 +34,33 @@ class HarnessTests(unittest.TestCase):
                 plan(dict(REQUEST, curve_abi=invalid), MATRIX)
 
     def test_mock_contract(self):
-        select = mock["mock_script"]
+        select = mock["mock_scripts"]
         base = "static u16 it87_h2ram_vector_base(void);"
         vectors = "\n".join(mock["VECTOR_MARKERS"])
-        self.assertEqual(select(base, "base"), "test-pwm.py")
-        self.assertEqual(select(vectors, "vectors"), "test-vector.py")
+        coordinates = vectors + "\n" + "\n".join(mock["COORDINATE_MARKERS"])
+        self.assertEqual(select(base, "base"), ("test-pwm.py",))
+        self.assertEqual(select(vectors, "vectors"), ("test-vector.py",))
+        self.assertEqual(select(coordinates, "coordinates"),
+                         ("test-vector.py", "test-curve-abstraction.py"))
         with self.assertRaisesRegex(ValueError, "Expected expanded"):
             select(base, "vectors")
+        with self.assertRaisesRegex(ValueError, "Expected coordinate"):
+            select(vectors, "coordinates")
         for marker in mock["VECTOR_MARKERS"]:
             with self.assertRaisesRegex(ValueError, "Expected base"):
                 select(base + "\n" + marker, "base")
-            # Partial implementations must still attempt the full test.
-            self.assertEqual(select(marker, "vectors"), "test-vector.py")
+            # Partial vector implementations still attempt the full test.
+            self.assertEqual(select(marker, "vectors"), ("test-vector.py",))
+        for marker in mock["COORDINATE_MARKERS"]:
+            with self.assertRaisesRegex(ValueError, "Expected base"):
+                select(marker, "base")
+            with self.assertRaisesRegex(ValueError, "Expected vector-only"):
+                select(vectors + "\n" + marker, "vectors")
+            with self.assertRaisesRegex(ValueError, "Expected coordinate"):
+                select(coordinates.replace(marker, ""), "coordinates")
+        for marker in mock["VECTOR_MARKERS"]:
+            with self.assertRaisesRegex(ValueError, "Expected coordinate"):
+                select(coordinates.replace(marker, ""), "coordinates")
         with self.assertRaises(ValueError):
             select(base, "auto")
 

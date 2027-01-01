@@ -20,6 +20,7 @@ parser.add_argument("--sanitize", action="store_true", help="enable UBSan")
 args = parser.parse_args()
 source = args.source.read_text()
 has_fast = "static int it87_h2ram_update_manual_duty(" in source
+has_staged = "struct it87_curve_image {" in source
 profiles = list(csv.DictReader(pathlib.Path(__file__).with_name("pwm-profiles.csv").open()))
 # Maintain an independent versioned capability fixture; don't silently omit newly added chips.
 enum = re.search(r"enum chips\s*\{(.*?)\};", source, re.S).group(1)
@@ -82,7 +83,10 @@ arrays = "\n".join(re.search(r"^static const u(?:8|16) " + name + r"\[\].*?;", s
                    for name in ("IT87_REG_PWM", "IT87_REG_PWM_8665", "IT87_REG_PWM_DUTY", "IT87_REG_AUTO_BASE", "IT87_H2RAM_G23_PWM",
                                 "IT87_H2RAM_G2_V1_PWM", "IT87_H2RAM_G2_VECTOR", "IT87_H2RAM_G3_VECTOR", "IT87_IT57XX_VECTOR"))
 state = source[source.index("\t/* IT879x H2RAM SmartFan state. */"):source.index("\tconst u8 *REG_FAN;")]
-preamble = f'#define HAS_FAST_DUTY {int(has_fast)}\n' + r'''
+curve_state = (source[source.index("#define IT87_CURVE_MAX_REGS"):
+                      source.index("struct it87_devices {")] if has_staged else "")
+preamble = (f'#define HAS_FAST_DUTY {int(has_fast)}\n'
+            f'#define HAS_STAGED {int(has_staged)}\n') + r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -97,6 +101,9 @@ typedef uint16_t u16;
 #define GENMASK(h,l) ((BIT((h)+1)-1) & ~(BIT(l)-1))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define NUM_PWM IT87_H2RAM_MAX_FANS
+#define NUM_TEMP 6
+#define is_power_of_2(x) ((x) && !((x) & ((x)-1)))
+#define __ffs(x) __builtin_ctzl(x)
 #define IT87_EXTVEC_B2_ENABLE(nr, vec) (0x212 + (nr)*0x10 + (vec)*4)
 #define IT87_EXTVEC_B3_ENABLE(nr) (0x31c + (nr)*0x10)
 #define IT87_REG_FAN_MAIN_CTRL 0x13
@@ -109,12 +116,12 @@ enum chips { it8603, it8606, it8607, it8613, it8620, it8622, it8625, it8628, it8
 enum it87_h2ram_smartfan_gen {
  IT87_H2RAM_SF_NONE, IT87_H2RAM_SF_G1, IT87_H2RAM_SF_G2, IT87_H2RAM_SF_G3
 };
-''' + constants + "\n" + arrays + r'''
+''' + constants + "\n" + arrays + "\n" + curve_state + r'''
 struct it87_data {
  enum chips type;
  int revision;
  bool newer, old, onoff, valid;
- u8 has_pwm;
+ u8 has_pwm, has_temp;
  u8 pwm_ctrl[NUM_PWM], pwm_duty[NUM_PWM], pwm_temp_map[NUM_PWM];
  u8 auto_pwm[NUM_PWM][4];
  int auto_temp[NUM_PWM][5];
@@ -158,6 +165,18 @@ static void wr(struct it87_data *d, u16 r, u8 v) {
  if (d->badwrite == r) { if (d->fail_once) d->badwrite = -1; return; }
  d->regs[r] = v;
 }
+#if HAS_STAGED
+/* These tests exercise the unchanged override paths with no draft.
+ * The separate abstraction test uses the actual commit/recovery functions.
+ * Fail rather than silently stub a staged commit in these legacy tests.
+ */
+static int it87_curve_recover_native(struct it87_data *d, int n) {
+ assert(!d->curve_recovery[n].count); return 0;
+}
+static int it87_curve_commit(struct it87_data *d, int n) {
+ (void)d; (void)n; assert(!"Unexpected commit in snapshot-only PWM test"); return -EIO;
+}
+#endif
 '''
 names = ("pwm_to_reg", "pwm_from_reg", "temp_map_from_reg", "temp_map_to_reg",
          "it87_h2ram_channel_count", "it87_is_it57xx_channel", "it87_uses_h2ram_vectors",
@@ -180,7 +199,7 @@ if has_fast:
 tests = r'''
 static void init(struct it87_data *d) {
  memset(d, 0, sizeof(*d)); d->newer = true; d->REG_PWM = IT87_REG_PWM;
- d->has_pwm = 0x7f; d->pwm_num_temp_map = 7; d->pwm_temp_map_mask = 7;
+ d->has_pwm = 0x7f; d->has_temp = 63; d->pwm_num_temp_map = 7; d->pwm_temp_map_mask = 7;
  d->badread = d->badwrite = -1; d->read = rd; d->write = wr;
  d->regs[IT87_SMARTFAN_ENABLE] = 0xa1;
 }
@@ -465,7 +484,7 @@ static void g1(void) {
 }
 static ssize_t source_map(struct it87_data *d, int n, int v) {
  struct device dev = {d}; struct sensor_device_attribute a = {{0}, n};
- char str[8]; snprintf(str, sizeof(str), "%d", v);
+ char str[16]; snprintf(str, sizeof(str), "%d", HAS_STAGED && v > 0 ? (int)BIT(v-1) : v);
  return set_pwm_temp_map(&dev,&a.attr,str,strlen(str));
 }
 static ssize_t start_pwm(struct it87_data *d, int n, int v) {
@@ -605,13 +624,14 @@ static void matrix(const char *name, enum chips type, int rev, int channels, int
   d.type=type; d.revision=rev; d.newer=duty8; d.old=old; d.onoff=shared;
   d.REG_PWM=alt?IT87_REG_PWM_8665:IT87_REG_PWM;
   d.has_pwm=(BIT(channels)-1)&(sparse?0x55:0xff);
+  int mapped_sources=HAS_STAGED && sources>NUM_TEMP?NUM_TEMP:sources;
   d.pwm_num_temp_map=sources; d.pwm_temp_map_shift=shift; d.pwm_temp_map_mask=shift?7:3;
   assert(it87_needs_extra_vector_disable(&d)==vectors);
   for(unsigned r=0;r<sizeof(d.regs);r++) d.regs[r]=(r*13+0x37)&255;
   d.regs[IT87_REG_FAN_CTL]=0xb0; d.regs[IT87_REG_FAN_MAIN_CTRL]=0xa7;
   d.fan_main_ctrl=0xa7; d.fan_ctl=0xb0;
   for(int n=0;n<channels;n++) {
-   d.regs[d.REG_PWM[n]]=0x80|((sources-1)<<shift);
+   d.regs[d.REG_PWM[n]]=0x80|((mapped_sources-1)<<shift);
    d.regs[IT87_REG_PWM_DUTY[n]]=71+n;
    for(int i=0;i<3;i++) d.regs[IT87_EXTVEC_B2_ENABLE(n,i)]=0xa3+i;
    d.regs[IT87_EXTVEC_B3_ENABLE(n)]=0xff;
@@ -672,7 +692,8 @@ static void matrix(const char *name, enum chips type, int rev, int channels, int
    memcpy(expected,orig,sizeof(orig));
    expected[d.REG_PWM[n]] &= ~(d.pwm_temp_map_mask << shift);
    assert(!memcmp(expected,d.regs,sizeof(expected)));
-   assert(source_map(&d,n,sources)>0 && !memcmp(orig,d.regs,sizeof(orig)));
+   assert(source_map(&d,n,mapped_sources)>0 && !memcmp(orig,d.regs,sizeof(orig)));
+   if(mapped_sources<sources) assert(source_map(&d,n,sources)==-EINVAL);
    // Direct write to a firmware-manual channel also creates an ownership snapshot.
    d.regs[d.REG_PWM[n]] &= 0x7f;
    if(!duty8) d.regs[d.REG_PWM[n]]=41;

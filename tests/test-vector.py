@@ -15,13 +15,15 @@ import tempfile
 qa = runpy.run_path(str(pathlib.Path(__file__).with_name("test-pwm.py")),
                     run_name="__main__")
 source, function, args = (qa[n] for n in ("source", "function", "args"))
-preamble = qa["preamble"].replace(" u8 has_pwm;", " u8 has_pwm, has_temp;")
+preamble = qa["preamble"]
+has_staged = qa["has_staged"]
 assert "has_temp;" in preamble, "Update the QA mock structure for has_temp"
 defs = source[source.index("enum it87_curve_engine {"):
               source.index("/* Native additive engines")]
 mock = r'''
 typedef int8_t s8;
-#define NUM_TEMP 6
+#define IT87_MIRROR_TEMP_FIRST NUM_TEMP
+#define IT87_MIRROR_TEMP_COUNT 9
 #define fallthrough __attribute__((fallthrough))
 #define clamp_val(v,lo,hi) ((v)<(lo)?(lo):((v)>(hi)?(hi):(v)))
 #define DIV_ROUND_CLOSEST(v,d) ((v)<0?((v)-(d)/2)/(d):((v)+(d)/2)/(d))
@@ -45,6 +47,20 @@ names = ("TEMP_TO_REG", "it87_native_additive", "it87_curve_engine",
          "it87_curve_temperature", "it87_curve_source", "it87_curve_read_field",
          "it87_curve_check_source", "it87_curve_edit_threshold",
          "it87_curve_write_field", "show_curve", "set_curve", "show_pwm")
+if has_staged:
+    # The field-level regression still uses the original independent fixtures.
+    # Extract added staging/selector helpers in dependency order.
+    names = ("TEMP_TO_REG", "it87_native_additive", "it87_curve_engine",
+             "it87_curve_part", "it87_curve_field", "it87_curve_read_saved",
+             "it87_curve_image_find", "it87_curve_image_set",
+             "it87_curve_read_image", "it87_curve_read_auto",
+             "it87_curve_stage_field", "it87_curve_temperature",
+             "it87_curve_source", "it87_curve_read_field_image",
+             "it87_curve_read_field", "it87_curve_check_source",
+             "it87_curve_edit_threshold", "it87_curve_write_field",
+             "it87_curve_get", "it87_curve_source_to_mask",
+             "it87_curve_mask_to_source", "it87_curve_show_mask",
+             "show_curve", "set_curve", "show_pwm")
 tests = r'''
 static ssize_t store(struct it87_data *d, int n, int a, long val) {
  struct device dev={d}; struct sensor_device_attribute_2 sa={{0},n,a};
@@ -76,7 +92,11 @@ static struct it87_curve_field fixture(int e,int n,int a) {
  else if(a>=CURVE_OFF&&a<=CURVE_START_PWM) BYTE(m+(a-CURVE_OFF)+h);
  else if(a==CURVE_SLOPE) {
   switch(e) {
-   case CURVE_NATIVE_ADD: P(m+4,127,0,0); break;
+   case CURVE_NATIVE_ADD:
+#if HAS_STAGED
+   case CURVE_SINGLE:
+#endif
+    P(m+4,127,0,0); break;
    case CURVE_NATIVE_COORD: P(m+4,255,0,3); P(b+12,112,4,0); break;
    case CURVE_G2: P(m+5,127,0,0); break;
    case CURVE_G3: BYTE(m+5); P(m+6,7,0,8); break;
@@ -87,6 +107,9 @@ static struct it87_curve_field fixture(int e,int n,int a) {
   if(e==CURVE_NATIVE_ADD) BYTE(b+12);
  } else {
   int i=(a-CURVE_EXTRA)/VECTOR_FIELDS,k=(a-CURVE_EXTRA)%VECTOR_FIELDS;
+#if HAS_STAGED
+  if(e==CURVE_SINGLE) return f;
+#endif
   if(i>=((e==CURVE_NATIVE_ADD||e==CURVE_G2)?3:9)) return f;
   int r=b+i*4;
   if(e==CURVE_NATIVE_ADD) {
@@ -137,7 +160,7 @@ static struct it87_curve_field fixture(int e,int n,int a) {
 }
 static void configure(struct it87_data *d,int chip,int rev,int gen,int minor,int ext,int channels) {
  init(d); d->type=chip; d->revision=rev; d->has_pwm=(1<<channels)-1;
- d->has_temp=63; d->h2ram_sf_gen=gen; d->h2ram_g2_minor=minor;
+ d->has_temp=63; d->pwm_temp_map_shift=3; d->h2ram_sf_gen=gen; d->h2ram_g2_minor=minor;
  d->it57xx_version=ext; d->it57xx_fans=ext==1?2:ext==2?4:0;
  memset(d->regs,0xa5,sizeof(d->regs));
  for(int n=0;n<6;n++) d->regs[IT87_REG_PWM[n]]=0xa0;
@@ -150,6 +173,10 @@ static void check_profile(const char *name,int chip,int rev,int gen,int minor,in
  int checked=0,hidden=0;
  printf("RUN vector %s\n",name); fflush(stdout);
  for(int n=0;n<NUM_PWM;n++) for(int a=0;a<CURVE_EXTRA+10*VECTOR_FIELDS;a++) {
+#if HAS_STAGED
+  /* Standard mask semantics are covered in the abstraction regression. */
+  if(a==CURVE_SOURCE_MASK) continue;
+#endif
   configure(&d,chip,rev,gen,minor,ext,channels);
   struct it87_curve_field expected=fixture(n<channels?engine:CURVE_NONE,n,a),actual;
   assert(it87_curve_engine(&d,n)==(n<channels?engine:CURVE_NONE));
@@ -228,7 +255,13 @@ static void native_snapshot(void) {
    assert(mode(&d,n,1)>0 && duty(&d,n,64)>0);
    assert(pwm_readback(&d,n)==64);
    assert(load(&d,n,CURVE_START_PWM)==110 && load(&d,n,a)==1);
+#if HAS_STAGED
+   assert(store(&d,n,CURVE_START_PWM,90)>0 && load(&d,n,CURVE_START_PWM)==90);
+   assert(pwm_readback(&d,n)==64);
+   d.curve_pending[n].count=0; /* discard draft; check exact legacy restore */
+#else
    assert(store(&d,n,CURVE_START_PWM,90)==-EBUSY);
+#endif
    assert(mode(&d,n,0)>0 && pwm_readback(&d,n)==255);
    assert(load(&d,n,CURVE_START_PWM)==110 && load(&d,n,a)==1);
    assert(mode(&d,n,2)>0 && pwm_readback(&d,n)==-ENODATA);
@@ -248,7 +281,13 @@ static void vector_snapshot(void) {
   assert(pwm_readback(&d,n)==64);
   assert(load(&d,n,CURVE_SOURCE)==2 && load(&d,n,CURVE_START_PWM)==110);
   assert(load(&d,n,CURVE_EXTRA+8*VECTOR_FIELDS+VECTOR_PWM)==190);
+#if HAS_STAGED
+  assert(store(&d,n,CURVE_START_PWM,90)>0 && load(&d,n,CURVE_START_PWM)==90);
+  assert(pwm_readback(&d,n)==64);
+  d.curve_pending[n].count=0; /* actual commit/abort tested separately */
+#else
   assert(store(&d,n,CURVE_START_PWM,90)==-EBUSY);
+#endif
   assert(mode(&d,n,2)>0);
   assert(load(&d,n,CURVE_START_PWM)==110 && load(&d,n,CURVE_EXTRA+8*VECTOR_FIELDS+VECTOR_PWM)==190);
  }
@@ -267,7 +306,11 @@ int main(void) {
  check_profile("G3",it87952,0,3,0,0,3,CURVE_G3);
  check_profile("G3 + IT57xx V1",it87952,0,3,0,1,5,CURVE_G3);
  check_profile("G3 + IT57xx V2",it87952,0,3,0,2,7,CURVE_G3);
+#if HAS_STAGED
+ check_profile("conventional single ramp",it8728,0,0,0,0,3,CURVE_SINGLE);
+#else
  check_profile("legacy (no vectors)",it8728,0,0,0,0,3,CURVE_NONE);
+#endif
  vector_faults(); native_snapshot(); vector_snapshot();
  puts("PASS: vector field mapping, sysfs handlers, ranges, source checks, reserved bits, ownership, and rollback");
  return 0;
