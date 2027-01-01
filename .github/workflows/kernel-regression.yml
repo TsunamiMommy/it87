@@ -1,0 +1,194 @@
+name: Kernel interface QA
+
+# Keep this workflow on the fork-only QA branch. A request is one pushed
+# commit of tests/kernel-request.json; the driver checkout is separate.
+on:
+  push:
+    branches:
+      - 'qa/kernel-interface'
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'TsunamiMommy/it87'
+    runs-on: ubuntu-24.04
+    outputs:
+      driver_repo: ${{ steps.matrix.outputs.driver_repo }}
+      driver_sha: ${{ steps.matrix.outputs.driver_sha }}
+      suite: ${{ steps.matrix.outputs.suite }}
+      source_matrix: ${{ steps.matrix.outputs.source_matrix }}
+      distro_matrix: ${{ steps.matrix.outputs.distro_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - name: Validate planner and harness
+        run: python3 -m unittest discover -s qa/tests -p 'test_kernel_harness.py' -v
+      - id: matrix
+        name: Resolve immutable driver revision and test matrix
+        run: python3 qa/tests/plan-kernel.py --github-output
+
+  mock:
+    needs: plan
+    if: github.repository == 'TsunamiMommy/it87'
+    name: PWM and vectors (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.driver_repo }}
+          ref: ${{ needs.plan.outputs.driver_sha }}
+          path: driver
+          persist-credentials: false
+      - name: Compile and execute PWM and vector helpers
+        env:
+          CC: ${{ matrix.cc }}
+          EXPECTED_SHA: ${{ needs.plan.outputs.driver_sha }}
+        run: |
+          test "$(git -C driver rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 qa/tests/test-vector.py driver/it87.c --cc "$CC" --sanitize
+
+  source:
+    needs: plan
+    if: github.repository == 'TsunamiMommy/it87'
+    name: Source / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.source_matrix) }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 160M
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev dwarves kmod ccache clang llvm lld python3 rsync zstd xz-utils
+      - id: toolchain
+        name: Record toolchain identity
+        run: |
+          fingerprint="$( { gcc --version; clang --version; ld --version; ld.lld --version; } | sha256sum | cut -c1-16 )"
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: matrix.profile == 'standard'
+        with:
+          path: .ccache
+          key: kernel-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ matrix.name }}-${{ hashFiles('qa/tests/kernel-matrix.json') }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.driver_repo }}
+          ref: ${{ needs.plan.outputs.driver_sha }}
+          path: driver
+          persist-credentials: false
+      - name: Build full configured kernel and external module
+        env:
+          EXPECTED_SHA: ${{ needs.plan.outputs.driver_sha }}
+          KERNEL_TAG: ${{ matrix.tag }}
+          PROFILE: ${{ matrix.profile }}
+          COMPILER: ${{ matrix.cc }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          test "$(git -C driver rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 qa/tests/test-kernel.py source --driver driver --tag "$KERNEL_TAG" --profile "$PROFILE" --cc "$COMPILER" --seed "$SEED" --work kernel-work --logs kernel-logs
+      - name: Summarize result
+        if: always()
+        run: |
+          if test -f kernel-logs/result.json; then
+            printf '### Kernel result\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat kernel-logs/result.json >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-${{ matrix.name }}
+          path: kernel-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  distro:
+    needs: plan
+    if: github.repository == 'TsunamiMommy/it87'
+    name: Distro headers / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.plan.outputs.distro_matrix) }}
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install matching distribution header package
+        env:
+          DISTRO: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          case "$DISTRO" in
+            ubuntu)
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates build-essential python3 kmod linux-headers-generic
+              ;;
+            debian)
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates build-essential python3 kmod linux-headers-amd64
+              ;;
+            fedora)
+              dnf -y install git ca-certificates gcc make binutils python3 kmod kernel-devel elfutils-libelf-devel findutils diffutils
+              ;;
+            *) exit 2 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.driver_repo }}
+          ref: ${{ needs.plan.outputs.driver_sha }}
+          path: driver
+          persist-credentials: false
+      - name: Build against installed distro headers
+        env:
+          EXPECTED_SHA: ${{ needs.plan.outputs.driver_sha }}
+        run: |
+          test "$(git -C driver rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir -p kernel-logs
+          cp /etc/os-release kernel-logs/os-release
+          python3 qa/tests/test-kernel.py headers --driver driver --logs kernel-logs
+      - name: Summarize result
+        if: always()
+        run: |
+          if test -f kernel-logs/result.json; then
+            printf '### Distro result\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat kernel-logs/result.json >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: distro-${{ matrix.name }}
+          path: kernel-logs/
+          if-no-files-found: warn
+          retention-days: 14
