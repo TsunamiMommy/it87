@@ -159,9 +159,11 @@ Changing between manual and full speed does not replace that snapshot.
 Returning control restores the saved configuration, not necessarily the
 original BIOS curve. For conventional controllers, an explicit transition
 from a nonautomatic configuration also selects automatic mode after
-validating the trip points. Automatic curve edits change the running
-hardware configuration; releasing a subsequent override does not undo
-those edits.
+validating the trip points. Automatic mode edits change the running hardware configuration;
+releasing a subsequent override does not undo those edits.
+The common curve interface also supports staged edits during owned
+manual/full-speed overrides. Writing mode 2 validates and programs the
+pending configuration; writing zero to `auto_curve_pending` discards it.
 
 On suspend/resume and driver removal, the driver restores saved firmware
 settings and, where appropriate, reapplies owned overrides on resume.
@@ -180,7 +182,7 @@ The first point also has an absolute hysteresis temperature.
 
 | Attribute | Range |
 |---|---|
-| `pwmN_auto_channels_temp` | One-based temperature input. |
+| `pwmN_auto_channels_temp` | One-hot hwmon input mask (1, 2, 4 for temp1, temp2, temp3). |
 | `pwmN_auto_pointK_temp` (K = 1–4) | −128000 to 127000 m°C |
 | `pwmN_auto_pointK_pwm` (K = 1–3) | 0–255, seven-bit resolution |
 | `pwmN_auto_point4_pwm` | Read-only full speed. |
@@ -190,7 +192,7 @@ Example: four increasing points from 30°C to 65°C.
 
 ```sh
 pwm _enable 0
-pwm _auto_channels_temp "$SRC"
+pwm _auto_channels_temp "$((1 << (SRC - 1)))"
 pwm _auto_point1_temp 30000
 pwm _auto_point1_temp_hyst 28000
 pwm _auto_point1_pwm 128
@@ -215,7 +217,8 @@ the increase in PWM counts per degree Celsius.
 
 | Attribute | Function / range |
 |---|---|
-| `pwmN_auto_channels_temp` | One-based chip-specific temperature selector. |
+| `pwmN_auto_channels_temp` | Standard hwmon temperature channel mask. |
+| `pwmN_auto_source` | One-based chip-specific hardware selector. |
 | `pwmN_auto_point1_temp` | Fan Stop threshold, m°C. |
 | `pwmN_auto_point2_temp` | Ramp start temperature, m°C. |
 | `pwmN_auto_point3_temp` | Full-speed temperature, m°C. |
@@ -233,19 +236,21 @@ Example: the normal ramp starts at 30°C and 144 counts, increases two
 counts per degree and reaches the full-speed guard at 65°C.
 
 ```sh
-pwm _enable 2
+pwm _enable 0
 pwm _auto_point3_temp 65000
-pwm _auto_channels_temp "$SRC"
+pwm _auto_source "$SRC"
 pwm _auto_point1_temp 0
 pwm _auto_point1_temp_hyst 0
 pwm _auto_point2_temp 30000
 pwm _auto_start 144
 pwm _auto_slope 16
+pwm _enable 2
 show_curve
 ```
 
 The manual duty and start PWM can share a register on newer native
-controllers. Release the override before changing the start PWM.
+controllers. In manual or full-speed override, automatic Start PWM
+changes are staged separately until mode 2 is requested.
 
 ## Hardware vector interfaces
 
@@ -266,13 +271,15 @@ Keep thresholds ordered and calculated duties within 0–255.
 
 ### Common vector setup
 
-Begin each vector-engine example with these settings. Automatic curve
-writes require an active automatic engine and no driver override.
-Set the full-speed guard, then disable native vectors, zero G2 slopes
-or park G3 coordinates before replacing the main curve.
+Begin each vector-engine example with these settings. Hold full speed
+while staging the automatic curve. Set the full-speed guard, then
+disable native vectors, zero G2 slopes or park G3 coordinates before
+replacing the main curve. After completing the appropriate
+engine-specific example, select mode 2 to validate and apply the pending
+curve (see the [coordinate editor](it87-vector-control.md#coordinate-editor-experimental)).
 
 ```sh
-pwm _enable 2
+pwm _enable 0
 pwm _auto_point3_temp 65000
 
 for i in 1 2 3 4 5 6 7 8 9; do
@@ -290,7 +297,7 @@ for i in 1 2 3 4 5 6 7 8 9; do
     fi
 done
 
-pwm _auto_channels_temp "$SRC"
+pwm _auto_source "$SRC"
 pwm _auto_point1_temp 0
 pwm _auto_point2_temp 30000
 pwm _auto_start 144
@@ -346,6 +353,7 @@ pwm _auto_vector_full_temp 60000
 for i in 1 2 3; do
     v "$i" enable 1
 done
+pwm _enable 2
 show_curve
 ```
 
@@ -382,6 +390,7 @@ v 2 slope_negative 0
 
 v 1 enable 1
 v 2 enable 1
+pwm _enable 2
 show_curve
 ```
 
@@ -411,8 +420,9 @@ and the slope magnitude is 0–127.
 
 G2 has no individual vector enable, PWM anchor, temperature source
 or hysteresis field. A zero slope removes a vector's contribution.
-H2RAM source selection refers to the firmware's aggregate physical
-temperature mirrors (1–9); it is not the local secondary `tempN` index.
+H2RAM raw source selection refers to the firmware's aggregate physical
+temperature mirrors (1–9). These are exposed as temp7–temp15 on the
+secondary hwmon device; its existing EC temperature indices are unchanged.
 
 Example: the same two slope changes as above, with the third unused.
 
@@ -424,6 +434,7 @@ v 1 slope 16
 v 2 temp 50000
 v 2 slope_negative 1
 v 2 slope 8
+pwm _enable 2
 show_curve
 ```
 
@@ -459,6 +470,7 @@ v 1 temp 40000
 v 2 pwm 204
 v 2 slope 16
 v 2 temp 50000
+pwm _enable 2
 show_curve
 ```
 
@@ -502,8 +514,8 @@ curve interface.
 ## Configuration and recovery
 
 - Use only attributes present for the selected channel and read the
-  values back after programming. Individual sysfs writes are not an
-  atomic curve update. Existing firmware settings outside a field's
+  values back after programming. Stage edits under an override where
+  supported; hardware activation is not an atomic register update. Existing firmware settings outside a field's
   writable range can be read but cannot be restored through that field.
 - If a write fails, stop programming and verify the current configuration
   and cooling. Restore the saved settings when possible. A write or

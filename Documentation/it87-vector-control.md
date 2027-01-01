@@ -23,8 +23,9 @@ extensions add up to two (v1) or four (v2) on the same hwmon device.
 Version 2 is limited to two extension channels through ECIO. The board
 configuration determines the exposed channels.
 
-Attributes for unsupported engines, fields and channels are absent.
-Conventional automatic controls and H2RAM G1 are described in the
+The conventional single-ramp engine also uses the common main fields (no
+additional vectors). Attributes for unsupported fields and channels are absent.
+Legacy four-point controls and H2RAM G1 are described in the
 [programming guide](it87-fan-control.md).
 
 ## Main curve
@@ -34,7 +35,8 @@ readable and writable where present.
 
 | Attribute | Function |
 |---|---|
-| `pwmN_auto_channels_temp` | Main temperature source (one-based selector, not a bitmask). |
+| `pwmN_auto_channels_temp` | hwmon temperature channel bitmask. Read-only for native additive engines (union of active sources). |
+| `pwmN_auto_source` | Main temperature source (one-based hardware selector). |
 | `pwmN_auto_point1_temp` | Fan Stop temperature. |
 | `pwmN_auto_point2_temp` | Main ramp start temperature. |
 | `pwmN_auto_point3_temp` | Full-speed temperature for the main source. |
@@ -91,9 +93,26 @@ for hysteresis. No particular temperature disables a G3 coordinate.
 | Native additive vector source | 1–6, subject to the available sources. |
 | H2RAM main source | 1–9, corresponding to firmware's aggregate physical temperature mirrors. |
 
-Native physical inputs 1–6 must be enabled. H2RAM selectors refer to
-aggregate firmware temperature mirrors, not the secondary hwmon device's
-local temperature indices. Consult the motherboard sensor mapping.
+The raw selector is available as `pwmN_auto_source`. Native physical
+inputs 1–6 must be enabled. H2RAM selectors refer to the firmware's
+aggregate temperature mirrors, not the existing local EC temperature
+indices. These mirrors are exposed on the H2RAM hwmon device as
+`temp7_input` through `temp15_input` with generic SmartFan source labels.
+Consult the motherboard sensor mapping for physical names.
+
+The standard `pwmN_auto_channels_temp` attribute uses bit N−1 for
+`tempN_input`. For example, native source 3 maps to the value 4;
+H2RAM source 3 maps to `temp9_input`, value 256. Only a single set bit
+can be written on single-source engines. Native additive engines report
+the union of the main and enabled vector sources; program them with
+`auto_source` and the existing per-vector `channels_temp` selectors.
+A raw source without a corresponding hwmon temperature channel returns
+`ENODATA` from the mask attribute. It can still be read via the raw
+selector.
+
+**ABI change:** Older versions of this out-of-tree driver accepted
+one-based selector values in `auto_channels_temp`. Do not reuse those
+numeric writes; use the new `auto_source` attribute or the hwmon mask.
 Selection of an unavailable H2RAM mirror (127 or the high bit set)
 returns `ENODATA`. Values outside the selector range return `EINVAL`.
 
@@ -102,23 +121,105 @@ through this interface. Software temperature injection is not exposed.
 
 ## Access and ownership
 
-Curve writes require `pwmN_enable=2`, an active automatic engine and no
-driver-owned manual/full-speed override. During an override, curve
-attributes describe the automatic configuration rather than the
-temporary manual or full-speed settings. See the programming guide
-for [PWM readback semantics](it87-fan-control.md#common-controls).
+Automatic curve attributes remain writable in mode 2, with the existing
+checked field-at-a-time programming behavior. To configure a complete
+curve without changing live automatic registers, first explicitly select
+`pwmN_enable=0` (full speed) or `pwmN_enable=1` (manual).
 
-Each write updates one field, preserves unrelated register bits and
-checks readback. There is no atomic whole-curve update. Read the existing
-settings, establish a safe full-speed threshold and disable or park
-existing vectors before changing the main curve. Enable native vectors
-last. Changing the threshold of an enabled native additive vector
-temporarily holds full PWM while the driver updates and re-enables that
-vector. On write failure, the driver attempts recovery;
-verify the configuration and cooling before continuing. Common errors
-are `EINVAL` (invalid value), `EBUSY` (override or inactive engine),
-`ENODATA` (unavailable temperature source), and `EIO` (I/O failure).
+While the driver owns an override, writes to curve attributes stage
+changes in a pending image. Reads report the pending automatic
+configuration; `pwmN` still describes the override. The original
+takeover snapshot remains unchanged.
+
+Writing mode 2 validates the pending main trip points and selectable
+sources, then programs the candidate curve. No pending edits means
+the previous exact snapshot restoration behavior is retained.
+Writing 0 to `pwmN_auto_curve_pending` discards uncommitted edits
+without modifying the live override. Suspend restores the original
+configuration and preserves drafts; driver removal discards drafts.
+
+Neither automatic field writes nor hardware activation are atomic.
+On native engines the staged activation holds full manual duty while
+rewriting thresholds/slopes and restores enables and Start PWM in
+order. On H2RAM, the private source remains selected until the
+candidate vector bytes have been written. Activation may have a
+temporary duty transition; hardware timing and rollback require
+validation on each supported engine. Stop on I/O error, verify cooling
+and retain the override until recovery succeeds.
 
 The exposed Fan Stop field is part of the autonomous hardware curve.
 Separate firmware/SMM Fan Stop policies and thermal events are not
 controlled by these attributes.
+
+
+## Coordinate editor (experimental)
+
+The separate coordinate editor translates a nondecreasing single-source
+temperature/PWM curve into engine-specific hardware fields. It does not
+change the meaning of the existing `auto_point1/2/3_temp` trip points
+or the raw vector attributes.
+
+| Attribute | Meaning |
+|---|---|
+| `pwmN_auto_curve_max_points` | Maximum supported coordinate count (read-only). |
+| `pwmN_auto_curve_count` | Draft count, 0 to discard the coordinate draft, or 2 through the reported maximum to begin a new draft. |
+| `pwmN_auto_curve_pointK_temp` | Temperature in m°C, 0–127000, rounded to whole degrees. |
+| `pwmN_auto_curve_pointK_pwm` | PWM counts, 0–255. |
+| `pwmN_auto_curve_pending` | 1 if any edits are pending; write 0 to discard all raw and coordinate edits. |
+
+The editor is available on the conventional single ramp (2 points),
+native additive (3), H2RAM G2 (4), native coordinate and G3/IT57xx
+(10). A two-point single ramp must end at the existing full-speed
+threshold with PWM 255. Native additive vector 3 is reserved for its
+independent full-speed guard; the compiler removes its slope contribution
+but preserves its enable, source and guard threshold.
+
+Explicitly enter mode 0 or 1 first, set the count, set every point's
+temperature and PWM, and then select mode 2. Coordinates must be strictly
+increasing in temperature and nondecreasing in PWM. Set Fan Stop,
+hysteresis, source and the full-speed guards separately via the existing
+attributes. Points must lie between Fan Stop and the full-speed guard.
+The final point holds its duty until full-speed override (except the
+single-ramp case, where the guard is the final point).
+The compiler calculates Q3 slopes, signed changes for additive engines,
+coordinate anchors and enable bits. It rejects out-of-range slopes or
+nominal rounding errors greater than one PWM count. This describes
+settled behavior, not exact measured duty at hysteresis/comparator
+boundaries. G3 unused coordinates are parked above the full-speed
+guard plus hysteresis; configurations without room to park them are
+rejected. Native additive ramp vectors use the main source and zero
+per-vector hysteresis; native main/shared hysteresis is retained.
+
+Coordinate draft attributes report `ENODATA` for unset points; count and
+pending reset to zero after successful activation. Read back the
+resulting raw vector fields to inspect the actual active configuration.
+Applications should retain their desired point list. Pending raw
+guard/source edits and coordinate drafts can be intermixed; the compiler
+replaces the normal ramp/extra vector fields when mode 2 is requested.
+A malformed or unrepresentable draft returns an error without applying
+the candidate. This editor is a driver-specific extension, not an
+alternate interpretation of hwmon's existing trip-point names.
+
+Example on a coordinate or additive vector engine (use a suitable
+noncritical fan with valid source and cooling requirements):
+
+```sh
+pwm _enable 0
+pwm _auto_source "$SRC"
+pwm _auto_point1_temp 0
+pwm _auto_point3_temp 65000
+pwm _auto_hyst_raw 0
+pwm _auto_curve_count 3
+pwm _auto_curve_point1_temp 30000
+pwm _auto_curve_point1_pwm 100
+pwm _auto_curve_point2_temp 40000
+pwm _auto_curve_point2_pwm 140
+pwm _auto_curve_point3_temp 50000
+pwm _auto_curve_point3_pwm 160
+pwm _enable 2
+```
+
+Use the `pwm` shell helper and device selection described in the
+[programming guide](it87-fan-control.md). The example is explanatory;
+qualify each engine on hardware before using the experimental editor
+for critical cooling.
