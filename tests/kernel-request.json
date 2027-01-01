@@ -1,6 +1,6 @@
 {
-  "driver_repo": "frankcrawford/it87",
-  "driver_sha": "d173663d0d213df3ad98107f50e470493ca20f40",
+  "driver_repo": "TsunamiMommy/it87",
+  "driver_sha": "f752a0f7534697ba61b0a726e1795bf2cd747703",
   "suite": "smoke",
   "seed": 20270101
 }
