@@ -71,16 +71,34 @@ def symbol_table(path):
     return result
 
 
-def trim_whitelist(symbols, imported, variant):
-    exclude = {"acpi_check_address_range"}
+def trim_required_absent(variant):
+    if variant == "count":
+        return {"acpi_check_address_range"}
     if variant == "both":
-        exclude |= {"acpi_resources_are_enforced"}
-    elif variant != "count":
-        raise ValueError("unknown trim variant")
-    keep = (set(imported) & set(symbols)) - exclude
+        return set(OPTIONAL)
+    raise ValueError("unknown trim variant")
+
+
+def trim_whitelist(symbols, imported, variant):
+    exclude = trim_required_absent(variant)
+    # CONFIG_MODVERSIONS makes modpost add module_layout as an implicit
+    # dependency. It is not an undefined ELF symbol reported by nm -u.
+    # Keep it if the normal kernel exports it, without fabricating exports.
+    keep = ((set(imported) | {"module_layout"}) & set(symbols)) - exclude
     if variant == "count" and "acpi_resources_are_enforced" in symbols:
         keep.add("acpi_resources_are_enforced")
     return sorted(keep)
+
+
+def validate_trim_exports(trimmed, required, variant):
+    retained = trim_required_absent(variant) & set(trimmed)
+    if retained:
+        raise RuntimeError("Trim scenario not realized: optional exports remain: "
+                           + ", ".join(sorted(retained)))
+    missing = set(required) - set(trimmed)
+    if missing:
+        raise RuntimeError("Trim scenario lost required kernel exports: "
+                           + ", ".join(sorted(missing)))
 
 
 def select_headers():
@@ -197,8 +215,9 @@ class Runner:
             self.report["stage"] = self.stage
             if not OPTIONAL <= set(symbols):
                 raise RuntimeError("Normal configuration must export both optional ACPI symbols for the trim fixture")
+            required = trim_whitelist(symbols, imports, variant)
             whitelist = work / "required-exports.txt"
-            whitelist.write_text("\n".join(trim_whitelist(symbols, imports, variant)) + "\n")
+            whitelist.write_text("\n".join(required) + "\n")
             shutil.copyfile(whitelist, self.logs / "required-exports.txt")
             self.run("trim-config", [src/"scripts/config", "--file", build/".config",
                                     "--enable", "TRIM_UNUSED_KSYMS",
@@ -207,15 +226,9 @@ class Runner:
             validate_config(build/".config", dict(expected, TRIM_UNUSED_KSYMS="y"))
             self.run("trim-kernel-build", make + [f"-j{self.jobs}", "vmlinux", "modules"])
             trimmed = self.record_kernel(build, "trimmed")
-            required_absent = {"acpi_check_address_range"}
-            if variant == "both":
-                required_absent |= {"acpi_resources_are_enforced"}
             self.stage = "trim-fixture-validation"
             self.report["stage"] = self.stage
-            if required_absent & set(trimmed):
-                raise RuntimeError("Trim scenario not realized: optional export remains in real Module.symvers")
-            if variant == "count" and "acpi_resources_are_enforced" not in trimmed:
-                raise RuntimeError("Trim scenario did not retain strict-policy export")
+            validate_trim_exports(trimmed, required, variant)
             self.module(make, driver, "trimmed")
 
     def headers(self, args, driver):

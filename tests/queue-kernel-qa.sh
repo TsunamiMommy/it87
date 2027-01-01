@@ -16,7 +16,7 @@ if [[ "$curve_abi" =~ ^[0-9]+$ ]] && (( $# == 3 )); then
     curve_abi=vectors
 fi
 case "$curve_abi" in base|vectors|coordinates) ;; *) echo "Invalid curve ABI: $curve_abi (use base, vectors or coordinates)" >&2; exit 2 ;; esac
-case "$suite" in smoke|legacy-clang|baseline|extended|all) ;; *) echo "Invalid suite: $suite" >&2; exit 2 ;; esac
+case "$suite" in smoke|legacy-clang|trim|baseline|extended|all) ;; *) echo "Invalid suite: $suite" >&2; exit 2 ;; esac
 [[ "$seed" =~ ^[0-9]+$ ]] || { echo "Seed must be an integer" >&2; exit 2; }
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"

@@ -81,6 +81,7 @@ using that token generally do not trigger further workflow runs.
 | --- | ---: | ---: | ---: |
 | smoke | 3 | 1 | 2 |
 | legacy-clang | 2 | 1 | 2 |
+| trim | 8 | 1 | 2 |
 | baseline | 52 | 3 | 2 |
 | extended | 93 | 3 | 2 |
 | all | 145 | 3 | 2 |
@@ -96,6 +97,9 @@ CI time and storage.
 - Smoke: v6.0, exact v6.10.11, v7.3 (GCC), Ubuntu headers.
 - Legacy-clang: v6.0 and v6.1 (Clang), plus Ubuntu headers and mocks.
   Use this suite to verify the old LLVM fixture without a full baseline run.
+- Trim: v6.0, v6.10.11, v6.12 and v7.3 with both trimmed-export
+  profiles (GCC), Ubuntu headers and mocks. Use this focused suite to
+  verify the optional ACPI export fixtures before running the full matrix.
 - Baseline: v6.0 through v6.19, v6.10.11, and v7.0 through v7.4,
   each using GCC and Clang; Ubuntu, Debian stable, and Fedora headers.
 - Extended: selected versions including API transition boundaries,
@@ -125,8 +129,12 @@ also unchanged. No SGX hardware is required to compile the kernel.
 
 The trimmed-export tests use an actual full kernel rebuild, not an
 edited Module.symvers. All normal module imports (except the selected
-optional ACPI exports) are whitelisted when possible. The resulting
-symbol table must really omit the requested symbols. An unpatched driver
+optional ACPI exports) are whitelisted when possible. The whitelist also
+retains `module_layout` if exported by the normal kernel: modpost adds
+this implicit module-versioning dependency, so it is absent from
+`nm -u`. The resulting symbol table must really omit the requested
+optional exports and retain every whitelisted export. Missing required
+exports are reported as an invalid trim fixture before module linking. An unpatched driver
 may fail modpost; that's a legitimate module-interface regression.
 If in-tree modules keep an optional symbol despite the fixture, the
 test fails as an unrealized fixture rather than reporting false coverage.

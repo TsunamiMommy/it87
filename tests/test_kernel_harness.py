@@ -15,7 +15,7 @@ REQUEST = json.loads((HERE / "kernel-request.json").read_text())
 
 class HarnessTests(unittest.TestCase):
     def test_matrix_counts_and_unique_jobs(self):
-        for suite, expected in [("smoke", 3), ("legacy-clang", 2), ("baseline", 52), ("extended", 93), ("all", 145)]:
+        for suite, expected in [("smoke", 3), ("legacy-clang", 2), ("trim", 8), ("baseline", 52), ("extended", 93), ("all", 145)]:
             out = planner["plan"](dict(REQUEST, suite=suite), MATRIX)
             jobs = out["source_matrix"]["include"]
             self.assertEqual(len(jobs), expected)
@@ -75,6 +75,15 @@ class HarnessTests(unittest.TestCase):
         jobs = planner["plan"](dict(REQUEST, suite="legacy-clang"), MATRIX)["source_matrix"]["include"]
         self.assertEqual({(j["tag"], j["cc"], j["profile"]) for j in jobs},
                          {("v6.0", "clang", "standard"), ("v6.1", "clang", "standard")})
+
+    def test_trim_suite(self):
+        out = planner["plan"](dict(REQUEST, suite="trim"), MATRIX)
+        self.assertEqual({(j["tag"], j["cc"], j["profile"])
+                          for j in out["source_matrix"]["include"]},
+                         {(tag, "gcc", profile)
+                          for tag in MATRIX["trim_tags"]
+                          for profile in ("trim-count", "trim-both")})
+        self.assertEqual(out["distro_matrix"]["include"], MATRIX["distros"][:1])
 
     def test_legacy_clang_kernel_config(self):
         get = kernel["source_config"]
@@ -146,6 +155,37 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(kernel["trim_whitelist"](symbols, imports, "count"),
                          ["acpi_resources_are_enforced","foo"])
         self.assertEqual(kernel["trim_whitelist"](symbols, imports, "both"),["foo"])
+
+    def test_trim_whitelist_implicit_module_layout(self):
+        # module_layout is exported but absent from nm -u on the normal module.
+        symbols = {k: "" for k in ("acpi_check_address_range",
+                                   "acpi_resources_are_enforced",
+                                   "module_layout", "foo", "bar")}
+        imports = {"acpi_check_address_range", "foo"}
+        whitelist = kernel["trim_whitelist"]
+        self.assertEqual(whitelist(symbols, imports, "count"),
+                         ["acpi_resources_are_enforced", "foo", "module_layout"])
+        self.assertEqual(whitelist(symbols, imports, "both"),
+                         ["foo", "module_layout"])
+        # If the normal kernel did not export it, do not fabricate it.
+        self.assertEqual(whitelist({"foo": ""}, imports, "both"), ["foo"])
+
+    def test_trim_fixture_validation(self):
+        validate = kernel["validate_trim_exports"]
+        required = {"module_layout", "foo", "acpi_resources_are_enforced"}
+        validate(required, required, "count")
+        with self.assertRaisesRegex(RuntimeError, "module_layout"):
+            validate(required - {"module_layout"}, required, "count")
+        with self.assertRaisesRegex(RuntimeError, "foo"):
+            validate(required - {"foo"}, required, "count")
+        with self.assertRaisesRegex(RuntimeError, "acpi_resources_are_enforced"):
+            validate(required - {"acpi_resources_are_enforced"}, required, "count")
+        with self.assertRaisesRegex(RuntimeError, "acpi_check_address_range"):
+            validate(required | {"acpi_check_address_range"}, required, "count")
+        both = required - {"acpi_resources_are_enforced"}
+        validate(both, both, "both")
+        with self.assertRaisesRegex(RuntimeError, "acpi_resources_are_enforced"):
+            validate(required, both, "both")
 
     def test_random_seed_reproducible(self):
         a = planner["plan"](dict(REQUEST,suite="extended",seed=42),MATRIX)

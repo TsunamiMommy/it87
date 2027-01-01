@@ -1,7 +1,7 @@
 {
   "driver_repo": "TsunamiMommy/it87",
-  "driver_sha": "f4c018962bd14d44632bfb5a117aa78568b03028",
-  "suite": "smoke",
+  "driver_sha": "47c7e8720ee67659b62e30ad6103dd5ab0c4e96a",
+  "suite": "trim",
   "seed": 20270101,
-  "curve_abi": "coordinates"
+  "curve_abi": "base"
 }
