@@ -9,6 +9,7 @@ import re
 HERE = pathlib.Path(__file__).resolve().parent
 SUITES = ("smoke", "legacy-clang", "baseline", "extended", "all")
 REPOS = ("TsunamiMommy/it87", "frankcrawford/it87")
+CURVE_ABIS = ("base", "vectors")
 
 
 def plan(request, matrix):
@@ -16,10 +17,14 @@ def plan(request, matrix):
     sha = request.get("driver_sha", "")
     suite = request.get("suite")
     seed = request.get("seed", 1)
+    # Historical requests always ran the vector tests; preserve that default.
+    curve_abi = request.get("curve_abi", "vectors")
     if repo not in REPOS or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("Use an allowed it87 repository and a full lowercase commit SHA")
     if suite not in SUITES or type(seed) is not int or not 0 <= seed <= 2**31 - 10:
         raise ValueError("Invalid suite or random seed")
+    if curve_abi not in CURVE_ABIS:
+        raise ValueError("Curve ABI must be base or vectors")
     jobs = []
 
     def add(tag, cc, profile="standard", rng_seed=0):
@@ -58,6 +63,7 @@ def plan(request, matrix):
     if len({job["name"] for job in jobs}) != len(jobs) or not 1 <= len(jobs) <= 250:
         raise ValueError("Duplicate or oversized matrix")
     return {"driver_repo": repo, "driver_sha": sha, "suite": suite,
+            "curve_abi": curve_abi,
             "source_matrix": {"include": jobs}, "distro_matrix": {"include": distros}}
 
 

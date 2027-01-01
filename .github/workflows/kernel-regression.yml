@@ -18,6 +18,7 @@ jobs:
       driver_repo: ${{ steps.matrix.outputs.driver_repo }}
       driver_sha: ${{ steps.matrix.outputs.driver_sha }}
       suite: ${{ steps.matrix.outputs.suite }}
+      curve_abi: ${{ steps.matrix.outputs.curve_abi }}
       source_matrix: ${{ steps.matrix.outputs.source_matrix }}
       distro_matrix: ${{ steps.matrix.outputs.distro_matrix }}
     steps:
@@ -30,11 +31,24 @@ jobs:
       - id: matrix
         name: Resolve immutable driver revision and test matrix
         run: python3 qa/tests/plan-kernel.py --github-output
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.matrix.outputs.driver_repo }}
+          ref: ${{ steps.matrix.outputs.driver_sha }}
+          path: driver
+          persist-credentials: false
+      - name: Verify the requested curve ABI before launching builds
+        env:
+          EXPECTED_SHA: ${{ steps.matrix.outputs.driver_sha }}
+          CURVE_ABI: ${{ steps.matrix.outputs.curve_abi }}
+        run: |
+          test "$(git -C driver rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 qa/tests/test-mock.py driver/it87.c --curve-abi "$CURVE_ABI" --check-only
 
   mock:
     needs: plan
     if: github.repository == 'TsunamiMommy/it87'
-    name: PWM and vectors (${{ matrix.cc }})
+    name: Mock / ${{ needs.plan.outputs.curve_abi }} (${{ matrix.cc }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -51,13 +65,14 @@ jobs:
           ref: ${{ needs.plan.outputs.driver_sha }}
           path: driver
           persist-credentials: false
-      - name: Compile and execute PWM and vector helpers
+      - name: Compile and execute requested PWM and curve helpers
         env:
           CC: ${{ matrix.cc }}
+          CURVE_ABI: ${{ needs.plan.outputs.curve_abi }}
           EXPECTED_SHA: ${{ needs.plan.outputs.driver_sha }}
         run: |
           test "$(git -C driver rev-parse HEAD)" = "$EXPECTED_SHA"
-          python3 qa/tests/test-vector.py driver/it87.c --cc "$CC" --sanitize
+          python3 qa/tests/test-mock.py driver/it87.c --curve-abi "$CURVE_ABI" --cc "$CC" --sanitize
 
   source:
     needs: plan

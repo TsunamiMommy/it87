@@ -8,6 +8,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 planner = runpy.run_path(str(HERE / "plan-kernel.py"))
 kernel = runpy.run_path(str(HERE / "test-kernel.py"))
+mock = runpy.run_path(str(HERE / "test-mock.py"))
 MATRIX = json.loads((HERE / "kernel-matrix.json").read_text())
 REQUEST = json.loads((HERE / "kernel-request.json").read_text())
 
@@ -20,6 +21,33 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(len(jobs), expected)
             self.assertEqual(len({j["name"] for j in jobs}), expected)
             self.assertLess(len(jobs), 256)
+
+    def test_curve_abi_request(self):
+        plan = planner["plan"]
+        for abi in ("base", "vectors"):
+            self.assertEqual(plan(dict(REQUEST, curve_abi=abi), MATRIX)["curve_abi"], abi)
+        old = dict(REQUEST)
+        old.pop("curve_abi", None)
+        self.assertEqual(plan(old, MATRIX)["curve_abi"], "vectors")
+        for invalid in ("auto", "unknown", "", None, True):
+            with self.assertRaisesRegex(ValueError, "Curve ABI"):
+                plan(dict(REQUEST, curve_abi=invalid), MATRIX)
+
+    def test_mock_contract(self):
+        select = mock["mock_script"]
+        base = "static u16 it87_h2ram_vector_base(void);"
+        vectors = "\n".join(mock["VECTOR_MARKERS"])
+        self.assertEqual(select(base, "base"), "test-pwm.py")
+        self.assertEqual(select(vectors, "vectors"), "test-vector.py")
+        with self.assertRaisesRegex(ValueError, "Expected expanded"):
+            select(base, "vectors")
+        for marker in mock["VECTOR_MARKERS"]:
+            with self.assertRaisesRegex(ValueError, "Expected base"):
+                select(base + "\n" + marker, "base")
+            # Partial implementations must still attempt the full test.
+            self.assertEqual(select(marker, "vectors"), "test-vector.py")
+        with self.assertRaises(ValueError):
+            select(base, "auto")
 
     def test_all_minor_tags_and_compilers(self):
         jobs = planner["plan"](dict(REQUEST, suite="baseline"), MATRIX)["source_matrix"]["include"]

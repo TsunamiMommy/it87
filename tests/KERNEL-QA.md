@@ -14,15 +14,32 @@ Uncommitted changes are not included. From the it87 repository:
 
 ```sh
 git fetch origin qa/kernel-interface
-git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- HEAD smoke
+git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fixes smoke base
 ```
 
 To test a different already-pushed branch or an exact commit:
 
 ```sh
-git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- vector-control baseline
-git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- HEAD extended 314159
+git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fan-curve-control baseline vectors
+git show origin/qa/kernel-interface:tests/queue-kernel-qa.sh | bash -s -- fixes extended base 314159
 ```
+
+The argument order is ref, suite, curve ABI, optional seed. Choose
+the expected interface deliberately:
+
+- `base`: pre-expanded-curve ABI (including fixes based on the
+  vector-control revert). Run the complete PWM regression.
+- `vectors`: revisions expected to expose the expanded curve ABI.
+  Run the PWM regression and the advanced vector/sysfs regression.
+
+The request records this choice alongside the immutable driver SHA.
+The queue helper and CI planner reject a base request if expanded curve
+markers are present, and reject a vectors request if they are absent,
+before scheduling kernel builds. The mock runner repeats that check and never
+falls back to the PWM-only test after a failed vector test. Tests for a
+changed curve ABI must be updated explicitly rather than skipped.
+Historical requests and commands that omit the ABI retain the vectors
+requirement; a numeric third argument still selects the old seed syntax.
 
 The helper verifies both origin URLs, validates the commit and request,
 creates a temporary detached QA worktree, commits only the request JSON
@@ -161,6 +178,17 @@ kmod and kernel-specific build tools. ccache is optional and used for
 source builds when available. Baseline CI uses a bounded compiler cache
 on the persistent QA branch; actual kernel object trees and Module.symvers
 are rebuilt, not synthesized.
+
+## Local mock checks
+
+Test the exact source with the same ABI contract as the CI request:
+
+```sh
+python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi base --cc gcc --sanitize
+python3 ../it87-kernel-qa/tests/test-mock.py it87.c --curve-abi vectors --cc clang --sanitize
+```
+
+Use one command appropriate to the revision, not both.
 
 ## Validation and scope
 
